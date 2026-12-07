@@ -50,6 +50,23 @@
 //!   traces.) A host that cannot give each console processor
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
+//!
+//! Two switches, off unless set, change that:
+//! - `LARP_CORES_EFFICIENT`: the whole process runs on the host's cores of
+//!   its slowest kind only (the efficient cores of a hybrid processor),
+//!   whatever `LARP_CORES` says: the process's mask is set to them, which
+//!   moves every thread it has and every thread it starts there (the host
+//!   libraries' too), and the title's masks are not passed on, as in `fast`.
+//!   For a host whose faster cores are not to be trusted; it costs speed.
+//!   A host whose cores are all alike binds nothing.
+//! - `LARP_BACKGROUND_APART`: where the title's threads are bound (`fast`),
+//!   the layer's background workers (pipeline compiles once the title
+//!   plays, the DirectStorage decompressors, the pipeline blob writer and
+//!   the COM reaper) are bound to the process's other processors. Below the
+//!   title's threads in priority they still took the other hardware thread
+//!   of a core a title thread runs on, which a priority cannot keep: two
+//!   hardware threads share one core's units. The host libraries' threads
+//!   (the card driver's among them) are left where they are.
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -229,6 +246,27 @@ fn better() -> Option<u64> {
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
+/// Whether the process runs on its host's slowest cores only
+/// (`LARP_CORES_EFFICIENT`, the module's text), read once.
+fn efficient_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CORES_EFFICIENT"))
+}
+
+/// The processors of the host's cores of its slowest class, where it has
+/// more than one class; `None` otherwise or where it does not describe its
+/// cores in one group.
+fn slowest() -> Option<u64> {
+    slowest_of(&classed_cores().ok()?)
+}
+
+/// [`slowest`] of the cores `cores` (efficiency class, processors).
+fn slowest_of(cores: &[(u8, u64)]) -> Option<u64> {
+    let lowest = cores.iter().map(|core| core.0).min()?;
+    let highest = cores.iter().map(|core| core.0).max()?;
+    (lowest != highest).then(|| cores.iter().filter(|core| core.0 == lowest).fold(0, |all, core| all | core.1))
+}
+
 /// What `LARP_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -268,6 +306,9 @@ pub fn start() {
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+    if background_mask().is_some() {
+        larp_gpu::on_background_thread(background_thread);
+    }
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -276,7 +317,120 @@ pub fn start() {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| {
+        if efficient_only() {
+            efficient()
+        } else if mode() == Mode::Fast {
+            chosen()
+        } else {
+            None
+        }
+    })
+}
+
+/// The process's processors as it was started (`GetProcessAffinityMask`),
+/// before [`efficient`] changes them; `None` where the host would not say.
+fn process_processors() -> Option<u64> {
+    static ALLOWED: OnceLock<Option<u64>> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        (get(process, &mut allowed, &mut system) != 0).then_some(allowed as u64)
+    })
+}
+
+/// [`bound_to`] under `LARP_CORES_EFFICIENT`: the process's processors set
+/// to the host's slowest cores among them (the module's text), and those.
+fn efficient() -> Option<usize> {
+    let Some(allowed) = process_processors() else {
+        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+        return None;
+    };
+    let wanted = slowest().unwrap_or(0) & allowed;
+    if wanted == 0 || wanted == allowed {
+        tracing::info!(
+            processors = listed(allowed),
+            "thread placement: LARP_CORES_EFFICIENT, but the process has no cores of a slower kind; nothing is bound"
+        );
+        return None;
+    }
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let set = host!("kernel32.dll", "SetProcessAffinityMask": extern "system" fn(*mut c_void, usize) -> i32);
+    if set(process, wanted as usize) == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "thread placement: LARP_CORES_EFFICIENT, but the host refused the process's mask; nothing is bound"
+        );
+        return None;
+    }
+    tracing::info!(
+        bound = listed(wanted),
+        left = listed(allowed & !wanted),
+        "thread placement: LARP_CORES_EFFICIENT: the process and all of its threads run on the host's slowest cores only; \
+         the title's own masks are not passed on"
+    );
+    Some(wanted as usize)
+}
+
+/// The processors the layer's background workers are bound to under
+/// `LARP_BACKGROUND_APART` (the module's text): the process's that the
+/// title's threads are not bound to. `None` when the switch is off, when
+/// nothing is bound, or no processor is left.
+fn background_mask() -> Option<usize> {
+    static APART: OnceLock<Option<usize>> = OnceLock::new();
+    *APART.get_or_init(|| {
+        if !larp_core::switch::on("LARP_BACKGROUND_APART") {
+            return None;
+        }
+        if efficient_only() {
+            // (Every thread is on the slowest cores already; the others are
+            // outside the process's processors now.)
+            tracing::info!("thread placement: LARP_BACKGROUND_APART is not used under LARP_CORES_EFFICIENT");
+            return None;
+        }
+        let (Some(bound), Some(allowed)) = (bound_to(), process_processors()) else {
+            tracing::info!("thread placement: LARP_BACKGROUND_APART, but the title's threads are not bound; nothing more is bound");
+            return None;
+        };
+        let rest = apart_from(allowed, bound as u64);
+        match rest {
+            Some(rest) => tracing::info!(
+                background = listed(rest),
+                title = listed(bound as u64),
+                "thread placement: LARP_BACKGROUND_APART: the layer's background workers (pipeline compiles once the \
+                 title plays, DirectStorage decompression, the blob writer, the reaper) run apart from the title's threads"
+            ),
+            None => tracing::info!(
+                "thread placement: LARP_BACKGROUND_APART, but no processor is left beside the title's; nothing more is bound"
+            ),
+        }
+        rest.map(|rest| rest as usize)
+    })
+}
+
+/// The processors of `allowed` outside `bound`, if any.
+fn apart_from(allowed: u64, bound: u64) -> Option<u64> {
+    let rest = allowed & !bound;
+    (rest != 0).then_some(rest)
+}
+
+/// Places the calling thread, one of the layer's background workers:
+/// apart from the title's processors (`apart`), or on all of the process's.
+/// Nothing unless [`background_mask`] has processors.
+pub fn background_thread(apart: bool) {
+    let Some(rest) = background_mask() else { return };
+    let mask = if apart { rest as u64 } else { process_processors().unwrap_or(rest as u64) };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if set(current_thread(), mask as usize) == 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: the host refused to place a background worker; it runs where it was"
+            )
+        });
+    }
 }
 
 fn chosen() -> Option<usize> {
@@ -510,7 +664,7 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let placed = if mode() == Mode::Title && !efficient_only() { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
@@ -548,7 +702,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{CONSOLE_PROCESSORS, Mode, apart_from, largest_cache_mask, parse_mode, slowest_of};
     use std::ffi::OsStr;
 
     #[test]
@@ -641,6 +795,34 @@ mod tests {
         let first = 0xffff;
         let fastest = 0x00ff;
         assert_eq!(largest_cache_mask(&[(96, first)], fastest), fastest);
+    }
+
+    /// An i9-14900K as Windows describes it: eight faster cores of two
+    /// hardware threads (0 to 15, class 1), sixteen efficient ones (16 to
+    /// 31, class 0).
+    fn raptor_lake() -> Vec<(u8, u64)> {
+        let fast = (0..8).map(|core| (1u8, 0b11u64 << (2 * core)));
+        let efficient = (16..32).map(|processor| (0u8, 1u64 << processor));
+        fast.chain(efficient).collect()
+    }
+
+    #[test]
+    fn the_slowest_cores_of_a_hybrid_host_are_its_efficient_ones() {
+        assert_eq!(slowest_of(&raptor_lake()), Some(0xffff_0000));
+    }
+
+    #[test]
+    fn a_host_of_one_kind_of_core_has_no_slowest() {
+        let alike: Vec<(u8, u64)> = (0..8).map(|core| (0u8, 0b11u64 << (2 * core))).collect();
+        assert_eq!(slowest_of(&alike), None);
+        assert_eq!(slowest_of(&[]), None);
+    }
+
+    #[test]
+    fn background_workers_take_the_processors_the_title_does_not() {
+        assert_eq!(apart_from(0xffff_ffff, 0xffff), Some(0xffff_0000));
+        assert_eq!(apart_from(0xffff, 0xffff), None, "nothing left");
+        assert_eq!(apart_from(0x00ff_ffff, 0xffff), Some(0x00ff_0000), "inside the process's processors only");
     }
 
     #[test]

@@ -2059,10 +2059,19 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut apart: Option<bool> = None;
                     loop {
                         if leaves(i, steady, holding_input()) {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
+                        }
+                        // Off the title's processors once it plays
+                        // (`LARP_BACKGROUND_APART`); on all of them while it
+                        // is held at its menu, where it has little to do.
+                        let keep_apart = !holding_input();
+                        if apart != Some(keep_apart) {
+                            apart = Some(keep_apart);
+                            crate::host::background_thread(keep_apart);
                         }
                         let asked = Instant::now();
                         let p = next(i);

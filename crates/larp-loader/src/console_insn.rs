@@ -509,7 +509,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
     }
-    let Some(op) = decoded.op else { return 0 };
+    let Some(op) = decoded.op else {
+        // Another thread replaced a wait instruction here ([`patch_wait`])
+        // after this one faulted on it: the thread runs what is there now.
+        return if was_patched(rip) { -1 } else { 0 };
+    };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
@@ -581,8 +585,19 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             let Some(r) = gpr(ctx, reg) else { return false };
             *r = u64::from(processor);
         }
-        Op::Monitorx => {}
-        Op::Mwaitx => std::hint::spin_loop(),
+        Op::Monitorx | Op::Mwaitx => {
+            if next.wrapping_sub(ctx.Rip) == 3 && patches_waits() {
+                // SAFETY: the instruction's 3 bytes, which the processor
+                // fetched; the page stays mapped (the title's code).
+                let insn = unsafe { std::ptr::read_unaligned(ctx.Rip as *const [u8; 3]) };
+                // SAFETY: `ctx.Rip` is the title's code, where this
+                // instruction just faulted.
+                unsafe { patch_wait(ctx.Rip, insn) };
+            }
+            if op == Op::Mwaitx {
+                std::hint::spin_loop();
+            }
+        }
         Op::Clwb { plain } => {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.
@@ -818,4 +833,205 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+/// `monitorx` and `mwaitx` without a prefix.
+const MONITORX: [u8; 3] = [0x0f, 0x01, 0xfa];
+const MWAITX: [u8; 3] = [0x0f, 0x01, 0xfb];
+/// What takes their place ([`patch_wait`]): a 3-byte no-op for `monitorx`,
+/// `pause` and a no-op for `mwaitx`; where only two bytes can change in one
+/// store, a short jump over the instruction (`EB 01`).
+const MONITORX_PATCH: [u8; 3] = [0x0f, 0x1f, 0x00];
+const MWAITX_PATCH: [u8; 3] = [0xf3, 0x90, 0x90];
+const JUMP_OVER_3: [u8; 2] = [0xeb, 0x01];
+
+/// Whether `monitorx` and `mwaitx` are replaced in place the first time they
+/// fault (`LARP_PATCH_WAITS`, off unless set). On a processor without them
+/// (every Intel one) each pass of a wait loop of the title's that uses them
+/// is two exceptions, through every vectored handler of the process, and the
+/// emulation waits for nothing either: `monitorx` arms nothing that a
+/// program can see, and `mwaitx` may return at any time for any reason, so
+/// `pause` (or nothing) is a correct `mwaitx`. Registers and flags are as
+/// the instructions leave them (they change none). The idea comes from the
+/// avatarmanz fork's `PATCH_WAITS`; this is written anew for this tree.
+#[cfg(windows)]
+fn patches_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_PATCH_WAITS");
+        if on {
+            tracing::info!(
+                "console instructions: monitorx and mwaitx are replaced in place at their first fault (LARP_PATCH_WAITS)"
+            );
+        }
+        on
+    })
+}
+
+/// The aligned 8-byte `word` of code with the wait instruction `insn` (its
+/// three bytes as read) at byte `offset` of it replaced: `None` where `insn`
+/// is not `monitorx` or `mwaitx`, the word does not hold its bytes there,
+/// or not even two of them lie in the word. The word unchanged where it
+/// holds the replacement already (another thread's).
+fn wait_patched(word: u64, offset: usize, insn: [u8; 3]) -> Option<u64> {
+    let patch = match insn {
+        MONITORX => MONITORX_PATCH,
+        MWAITX => MWAITX_PATCH,
+        _ => return None,
+    };
+    let mut bytes = word.to_le_bytes();
+    let (here, new): (&[u8], &[u8]) = if offset + 3 <= 8 {
+        (&insn[..], &patch[..])
+    } else if offset + 2 == 8 {
+        (&insn[..2], &JUMP_OVER_3[..])
+    } else {
+        return None;
+    };
+    let range = offset..offset + here.len();
+    if &bytes[range.clone()] == new {
+        return Some(word);
+    }
+    if &bytes[range.clone()] != here {
+        return None;
+    }
+    bytes[range].copy_from_slice(new);
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// Addresses where a wait instruction was (or is being) replaced, so that a
+/// thread that faulted on the old bytes and finds new ones resumes there
+/// ([`emulate`]). 0: a free slot. Full, nothing more is replaced.
+#[cfg(windows)]
+static PATCHED: [AtomicU64; 512] = [const { AtomicU64::new(0) }; 512];
+/// Wait instructions replaced so far.
+#[cfg(windows)]
+static PATCHED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn was_patched(at: u64) -> bool {
+    at != 0 && PATCHED.iter().any(|slot| slot.load(std::sync::atomic::Ordering::Acquire) == at)
+}
+
+/// Takes a slot of [`PATCHED`] for `at`: false when they are all taken.
+#[cfg(windows)]
+fn note_patched(at: u64) -> bool {
+    use std::sync::atomic::Ordering::AcqRel;
+    PATCHED.iter().any(|slot| match slot.compare_exchange(0, at, AcqRel, std::sync::atomic::Ordering::Acquire) {
+        Ok(_) => true,
+        Err(there) => there == at,
+    })
+}
+
+/// Replaces the wait instruction `insn` at `at` in one atomic store of the
+/// aligned word that holds it ([`wait_patched`]): a thread running the code
+/// sees the old instruction (and faults, and finds the new one: [`emulate`])
+/// or the new one. One thread replaces at a time ([`REPLACING`], shared
+/// with [`jump_over`]); one that finds it taken leaves it to the next
+/// fault. False where nothing was replaced.
+///
+/// # Safety
+/// `at` is code of the process, which stays mapped, where `insn` faulted.
+#[cfg(windows)]
+unsafe fn patch_wait(at: u64, insn: [u8; 3]) -> bool {
+    let word = at & !7;
+    let offset = (at - word) as usize;
+    if offset + 2 > 8 {
+        // Not even a jump over it lies in one word ([`wait_patched`]).
+        return false;
+    }
+    if !note_patched(at) {
+        return false;
+    }
+    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let mut old = 0;
+    // SAFETY: an aligned word of code, made writable while it changes and
+    // given its protection back; the store is atomic.
+    let replaced = unsafe {
+        let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
+        let mut done = false;
+        if writable {
+            let cell = AtomicU64::from_ptr(word as *mut u64);
+            done = cell.fetch_update(Relaxed, Relaxed, |v| wait_patched(v, offset, insn)).is_ok();
+            VirtualProtect(word as *const _, 8, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), word as *const _, 8);
+        }
+        done
+    };
+    REPLACING.store(false, std::sync::atomic::Ordering::Release);
+    if replaced {
+        let n = PATCHED_COUNT.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::debug!(at = format_args!("{at:#x}"), replaced = n, "console instructions: wait instructions replaced in place");
+        }
+    }
+    replaced
+}
+
+#[cfg(test)]
+mod wait_patch_tests {
+    use super::*;
+
+    fn word_with(offset: usize, insn: &[u8]) -> u64 {
+        let mut bytes = [0xccu8; 8];
+        bytes[offset..offset + insn.len()].copy_from_slice(insn);
+        u64::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn mwaitx_becomes_pause_and_nop_where_it_fits() {
+        for offset in 0..=5 {
+            let word = word_with(offset, &MWAITX);
+            let new = wait_patched(word, offset, MWAITX).expect("fits");
+            assert_eq!(new, word_with(offset, &MWAITX_PATCH), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn monitorx_becomes_a_three_byte_nop() {
+        let word = word_with(2, &MONITORX);
+        assert_eq!(wait_patched(word, 2, MONITORX), Some(word_with(2, &MONITORX_PATCH)));
+    }
+
+    #[test]
+    fn two_bytes_left_in_the_word_take_a_jump_over() {
+        let word = word_with(6, &MWAITX[..2]);
+        assert_eq!(wait_patched(word, 6, MWAITX), Some(word_with(6, &JUMP_OVER_3)));
+    }
+
+    #[test]
+    fn one_byte_left_in_the_word_is_left_alone() {
+        let word = word_with(7, &MWAITX[..1]);
+        assert_eq!(wait_patched(word, 7, MWAITX), None);
+    }
+
+    #[test]
+    fn other_bytes_are_never_changed() {
+        let word = word_with(1, &[0x0f, 0x01, 0xf9]);
+        assert_eq!(wait_patched(word, 1, MWAITX), None, "bytes in memory are not the instruction");
+        assert_eq!(wait_patched(word, 1, [0x0f, 0x01, 0xf9]), None, "not a wait instruction");
+    }
+
+    #[test]
+    fn a_word_already_replaced_is_kept() {
+        let done = word_with(3, &MWAITX_PATCH);
+        assert_eq!(wait_patched(done, 3, MWAITX), Some(done));
+        let jumped = word_with(6, &JUMP_OVER_3);
+        assert_eq!(wait_patched(jumped, 6, MONITORX), Some(jumped));
+    }
+
+    #[test]
+    fn the_replacements_are_what_they_say() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+        let one = |bytes: &[u8]| Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE).decode();
+        let nop = one(&MONITORX_PATCH);
+        assert_eq!((nop.mnemonic(), nop.len()), (Mnemonic::Nop, 3));
+        let pause = one(&MWAITX_PATCH);
+        assert_eq!((pause.mnemonic(), pause.len()), (Mnemonic::Pause, 2));
+        let jump = one(&JUMP_OVER_3);
+        assert_eq!((jump.mnemonic(), jump.near_branch_target()), (Mnemonic::Jmp, 3));
+        assert_eq!(one(&MWAITX).code(), Code::Mwaitx);
+        assert_eq!(one(&MONITORX).code(), Code::Monitorxq);
+    }
 }

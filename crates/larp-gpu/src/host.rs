@@ -1226,6 +1226,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
+                crate::host::background_thread(true);
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -1935,6 +1936,27 @@ pub fn on_frame_thread(start: fn()) {
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// What the layer's background workers call to be placed
+/// (`LARP_BACKGROUND_APART`, `larp-hle`'s placement): `true` keeps the
+/// calling thread off the processors the title's threads are bound to,
+/// `false` lets it run on all of the process's processors again.
+static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Sets what each of the layer's background workers calls to be placed.
+pub fn on_background_thread(place: fn(bool)) {
+    let _ = ON_BACKGROUND_THREAD.set(place);
+}
+
+/// Places the calling thread, one of the layer's background workers
+/// (pipeline compiles, the blob writer, the COM reaper): apart from the
+/// title's processors (`apart`) or on all of the process's. Nothing where
+/// no placement was set.
+pub(crate) fn background_thread(apart: bool) {
+    if let Some(place) = ON_BACKGROUND_THREAD.get() {
+        place(apart);
     }
 }
 
