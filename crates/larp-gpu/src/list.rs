@@ -1070,6 +1070,35 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// With `LARP_BARRIER_COALESCE=1` (`crate::barriers::coalesce_on`): of the
+/// host barriers of one legacy call, leaves out each UAV or aliasing
+/// barrier that is an exact repeat of an earlier one, and every UAV barrier
+/// on a named resource when the call has one on every resource (a null
+/// resource: any unordered access, which holds the named one's). Barriers
+/// of one `ResourceBarrier` call stand at the same point of the list, so
+/// what is left out orders nothing the kept ones do not. Transitions are
+/// never touched.
+fn coalesce_legacy(host: &mut Vec<Barrier>) {
+    const ALIASING: u32 = 1;
+    const UAV: u32 = 2;
+    let all_uav = host.iter().any(|b| b.kind == UAV && b.first.is_null());
+    let mut seen: Vec<(u32, u32, This, u64)> = Vec::new();
+    host.retain(|b| {
+        if b.kind != UAV && b.kind != ALIASING {
+            return true;
+        }
+        if b.kind == UAV && all_uav && !b.first.is_null() {
+            return false;
+        }
+        let key = (b.kind, b.flags, b.first, b.second);
+        if seen.contains(&key) {
+            return false;
+        }
+        seen.push(key);
+        true
+    });
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1090,6 +1119,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        }
+        if crate::barriers::coalesce_on() && host.len() > 1 {
+            let before = host.len();
+            coalesce_legacy(&mut host);
+            crate::barriers::coalesced(before, host.len());
         }
         if !host.is_empty() {
             #[cfg(feature = "diagnostics")]
@@ -3205,5 +3239,47 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod coalesce_legacy_tests {
+    use super::{Barrier, This, coalesce_legacy};
+
+    fn b(kind: u32, first: usize, second: u64) -> Barrier {
+        Barrier { kind, flags: 0, first: first as This, second, last: 0 }
+    }
+
+    fn keys(v: &[Barrier]) -> Vec<(u32, usize, u64)> {
+        v.iter().map(|b| (b.kind, b.first as usize, b.second)).collect()
+    }
+
+    #[test]
+    fn repeated_all_resource_uav_barriers_go_once() {
+        let mut v = vec![b(2, 0, 0), b(2, 0, 0), b(2, 0, 0)];
+        coalesce_legacy(&mut v);
+        assert_eq!(keys(&v), vec![(2, 0, 0)]);
+    }
+
+    #[test]
+    fn named_uav_barriers_go_beside_an_all_resource_one() {
+        let mut v = vec![b(2, 0x1000, 0), b(2, 0, 0), b(2, 0x2000, 0)];
+        coalesce_legacy(&mut v);
+        assert_eq!(keys(&v), vec![(2, 0, 0)]);
+    }
+
+    #[test]
+    fn named_uav_barriers_stay_without_an_all_resource_one() {
+        let mut v = vec![b(2, 0x1000, 0), b(2, 0x2000, 0), b(2, 0x1000, 0)];
+        coalesce_legacy(&mut v);
+        assert_eq!(keys(&v), vec![(2, 0x1000, 0), (2, 0x2000, 0)]);
+    }
+
+    #[test]
+    fn transitions_are_never_touched() {
+        let t = Barrier { kind: 0, flags: 0, first: 0x3000 as This, second: 0x0004_0000_0000, last: 0x8 };
+        let mut v = vec![t, t, b(2, 0, 0), b(1, 0, 0), b(1, 0, 0), b(1, 0x1000, 0x2000)];
+        coalesce_legacy(&mut v);
+        assert_eq!(keys(&v), vec![(0, 0x3000, 0x0004_0000_0000), (0, 0x3000, 0x0004_0000_0000), (2, 0, 0), (1, 0, 0), (1, 0x1000, 0x2000)]);
     }
 }
