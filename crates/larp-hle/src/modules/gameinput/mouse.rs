@@ -364,6 +364,13 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "none",
     },
     ControlMeta {
+        key: "vehicle_weapon_wheel",
+        aliases: &[],
+        label: "Weapon wheel (in vehicle)",
+        about: "While driving (keyboard_driving): hold for the weapon wheel (presses LB). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
@@ -535,6 +542,11 @@ struct Bindings {
     radio_vks: Vec<u8>,
     /// Held while driving: headlights (presses B). None by default.
     headlights_vks: Vec<u8>,
+    /// Held while driving: the weapon wheel (presses LB). None by default.
+    vehicle_weapon_wheel_vks: Vec<u8>,
+    /// Whether the trigger keys (`aim_key` / `shoot_key`, Z / X) brake and accelerate at the
+    /// wheel as on a pad (`wheel_trigger_keys = 0` turns them off there; W / S still drive).
+    wheel_trigger_keys: bool,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
     right_drag_vks: Vec<u8>,
@@ -965,6 +977,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
         headlights_vks: optional_keys(&["headlights"]),
+        vehicle_weapon_wheel_vks: optional_keys(&["vehicle_weapon_wheel"]),
+        wheel_trigger_keys: custom
+            .get("wheel_trigger_keys")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false" | "no")),
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
         flight: FlightBinds {
@@ -2549,7 +2565,8 @@ fn eval_buttons(
                 && !(in_vehicle
                     && (cfg.horn_vks.contains(&vk)
                         || cfg.radio_vks.contains(&vk)
-                        || cfg.headlights_vks.contains(&vk)))
+                        || cfg.headlights_vks.contains(&vk)
+                        || cfg.vehicle_weapon_wheel_vks.contains(&vk)))
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
@@ -2563,6 +2580,9 @@ fn eval_buttons(
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
             buttons |= B;
+        }
+        if any_bound_vk_held(keys, mb, &cfg.vehicle_weapon_wheel_vks) {
+            buttons |= LEFT_SHOULDER;
         }
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
@@ -2586,7 +2606,8 @@ fn eval_buttons(
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)
-                    || cfg.headlights_vks.contains(&vk)))
+                    || cfg.headlights_vks.contains(&vk)
+                    || cfg.vehicle_weapon_wheel_vks.contains(&vk)))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -2633,8 +2654,9 @@ fn apply_driving_overrides(
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
         *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+        let trigger_key = |vk: u8| if cfg.wheel_trigger_keys { on(vk) } else { 0.0 };
+        *left_trigger = trigger_key(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+        *right_trigger = trigger_key(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
@@ -3406,6 +3428,8 @@ mod tests {
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
+            vehicle_weapon_wheel_vks: Vec::new(),
+            wheel_trigger_keys: true,
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
@@ -3552,6 +3576,34 @@ mod tests {
         assert_eq!(space(&b), 0);
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = none\n"));
         assert_eq!(space(&b), X);
+    }
+
+    #[test]
+    fn vehicle_weapon_wheel_and_tab_radio_act_only_in_a_vehicle() {
+        let mut b = default_bindings();
+        b.vehicle_weapon_wheel_vks = vec![b'Q'];
+        b.radio_vks = vec![0x09];
+        // On foot: Q is still cover (RB), Tab still the weapon wheel (LB).
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(0x09)], 0, false, false, false), LEFT_SHOULDER);
+        // Driving: Q is the weapon wheel (LB) and not cover; Tab is D-pad Left (radio) and not LB.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(0x09)], 0, true, false, false), LEFT);
+    }
+
+    #[test]
+    fn wheel_trigger_keys_off_leaves_z_and_x_idle_at_the_wheel() {
+        let mut cfg = default_bindings();
+        let run = |cfg: &Bindings, keys: &[KeyState]| {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(cfg, keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            (lt, rt)
+        };
+        assert_eq!(run(&cfg, &[ks(b'Z'), ks(b'X')]), (1.0, 1.0));
+        cfg.wheel_trigger_keys = false;
+        assert_eq!(run(&cfg, &[ks(b'Z'), ks(b'X')]), (0.0, 0.0));
+        // W / S still drive.
+        assert_eq!(run(&cfg, &[ks(b'S'), ks(b'W')]), (1.0, 1.0));
     }
 
     #[test]
