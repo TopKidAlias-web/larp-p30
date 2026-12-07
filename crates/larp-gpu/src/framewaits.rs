@@ -31,7 +31,7 @@
 
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use std::time::{Duration, Instant};
 
 /// A call of the title's into the layer that its frame's threads make.
@@ -270,6 +270,154 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     LAST_SLEEP.set(Some((key, returned)));
 }
 
+/// `LARP_FENCE_POLL_AT`: the places in the title (offsets in its image, as
+/// the report of its `Sleep` calls names them, `+0x...`) whose `Sleep(0)`
+/// and `Sleep(1)` poll a fence or a word the card's work stores, and so
+/// wait instead for the next fence the layer sets or bottom-of-pipe word it
+/// stores ([`moved`], [`wait_for_move`]). Empty (unset, the default): none,
+/// and every `Sleep` is the host's.
+///
+/// What it is for: the title's render thread ends a frame spinning with
+/// `Sleep(0)` on the fence of the frame before, and its pools' `Sleep(1)`
+/// loops wait for the card to give pages, lists or slots back. A
+/// `Sleep(0)` spin keeps a processor busy (the other hardware thread of its
+/// core runs slower, and the title's threads and the layer's frame threads
+/// share the host's better cores), and on a processor with other threads
+/// ready it may give them the rest of a time slice before it looks again;
+/// a `Sleep(1)` sleeps a whole timer step (1 ms at the least) after the
+/// card has given back what it waits for. Here the thread sleeps until a
+/// fence moves or a word is stored, and looks at once then.
+///
+/// What it keeps: the title's own test of its word is unchanged and decides
+/// when its loop ends; only how long each `Sleep` takes changes: at most a
+/// millisecond (a `Sleep(0)` may take a whole time slice on the host; a
+/// `Sleep(1)` takes about as long as the host's). A `Sleep`
+/// returns at once when a fence moved or a word was stored since this
+/// thread's last one returned, which the title may not have seen yet. A
+/// place that polls something else (a spin lock) only waits up to that
+/// millisecond each time: list only places the report shows looping at a
+/// fence.
+fn fence_poll_places() -> &'static [usize] {
+    static PLACES: OnceLock<Vec<usize>> = OnceLock::new();
+    PLACES.get_or_init(|| {
+        let places = parse_places(std::env::var("LARP_FENCE_POLL_AT").ok().as_deref());
+        if !places.is_empty() {
+            let listed: Vec<String> = places.iter().map(|at| format!("+{at:#x}")).collect();
+            tracing::info!(
+                "the title's Sleep(0) and Sleep(1) at {} wait for the next fence set or word stored (LARP_FENCE_POLL_AT)",
+                listed.join(", ")
+            );
+        }
+        places
+    })
+}
+
+/// [`fence_poll_places`]' value: offsets in hex (`+0x1a2b`, `0x1a2b` or
+/// `1a2b`), separated by commas, semicolons or spaces. What does not read
+/// as one is left out, with a warning.
+fn parse_places(value: Option<&str>) -> Vec<usize> {
+    let Some(value) = value else { return Vec::new() };
+    let mut places = Vec::new();
+    for word in value.split([',', ';', ' ', '\t']).map(str::trim).filter(|w| !w.is_empty()) {
+        let digits = word.trim_start_matches('+');
+        let digits = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")).unwrap_or(digits);
+        match usize::from_str_radix(digits, 16) {
+            Ok(at) if !places.contains(&at) => places.push(at),
+            Ok(_) => {}
+            Err(_) => tracing::warn!("LARP_FENCE_POLL_AT: {word:?} is not an offset in hex; left out"),
+        }
+    }
+    places
+}
+
+/// Whether the title's `Sleep` from `at` (its offset in the title's image)
+/// waits for a fence instead ([`fence_poll_places`]).
+pub fn fence_poll_place(at: usize) -> bool {
+    let places = fence_poll_places();
+    !places.is_empty() && places.contains(&at)
+}
+
+/// Fences set and words stored by the layer so far ([`moved`]).
+static MOVES: AtomicU64 = AtomicU64::new(0);
+/// Threads in [`wait_for_move`]'s wait now: [`moved`] takes the lock to
+/// wake them only when there are some.
+static MOVE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+/// What [`wait_for_move`] sleeps on.
+static MOVE_GATE: (Mutex<()>, std::sync::Condvar) = (Mutex::new(()), std::sync::Condvar::new());
+
+/// With [`fence_poll_places`]: per frame report, the `Sleep` calls made a
+/// wait for a fence: those that returned at once (a move since the
+/// thread's last), those a move woke, those that waited their whole time.
+static MOVE_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+thread_local! {
+    /// [`MOVES`] when this thread's last [`wait_for_move`] returned.
+    static MOVES_SEEN: Cell<u64> = const { Cell::new(u64::MAX) };
+}
+
+/// The layer set a fence or stored a word the card's work writes (a
+/// bottom-of-pipe write) in title memory: a poll that waits for one looks
+/// again ([`wait_for_move`]). Nothing without [`fence_poll_places`].
+pub(crate) fn moved() {
+    if fence_poll_places().is_empty() {
+        return;
+    }
+    MOVES.fetch_add(1, SeqCst);
+    if MOVE_WAITERS.load(SeqCst) > 0 {
+        let _gate = MOVE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        MOVE_GATE.1.notify_all();
+    }
+}
+
+/// In place of the title's `Sleep(ms)` (0 or 1) at a place that polls a
+/// fence ([`fence_poll_places`]): returns at once when a fence moved since
+/// this thread's last call returned, else when one moves, or after a
+/// millisecond.
+pub fn wait_for_move(ms: u32) {
+    let seen = MOVES_SEEN.get();
+    let now = MOVES.load(SeqCst);
+    if now != seen {
+        MOVES_SEEN.set(now);
+        MOVE_WAITS[0].fetch_add(1, Relaxed);
+        return;
+    }
+    let until = Instant::now() + Duration::from_millis(u64::from(ms.max(1)));
+    MOVE_WAITERS.fetch_add(1, SeqCst);
+    let mut woken = false;
+    {
+        let mut gate = MOVE_GATE.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if MOVES.load(SeqCst) != seen {
+                woken = true;
+                break;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            gate = MOVE_GATE.1.wait_timeout(gate, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+    MOVE_WAITERS.fetch_sub(1, SeqCst);
+    MOVES_SEEN.set(MOVES.load(SeqCst));
+    MOVE_WAITS[if woken { 1 } else { 2 }].fetch_add(1, Relaxed);
+}
+
+/// The report's line for [`wait_for_move`], when it was used.
+fn move_waits(frames: f64) {
+    let [passed, woken, whole] = MOVE_WAITS.each_ref().map(|c| c.swap(0, Relaxed));
+    if passed + woken + whole == 0 {
+        return;
+    }
+    tracing::info!(
+        "the title's Sleep at its fence polls (LARP_FENCE_POLL_AT), per frame over {frames:.0} frames: {:.1} returned at \
+         once (a fence had moved), {:.1} woken by a fence or word, {:.1} waited their whole time",
+        passed as f64 / frames,
+        woken as f64 / frames,
+        whole as f64 / frames,
+    );
+}
+
 /// The report's line for the title's `Sleep` calls.
 fn sleeps(frames: f64) {
     let mut places: Vec<(usize, [u64; 4])> = SLEEPS
@@ -314,6 +462,7 @@ fn sleeps(frames: f64) {
 /// report, `frames` being the frames of that time.
 pub(crate) fn report(frames: f64) {
     sleeps(frames);
+    move_waits(frames);
     // A frame's count in each millisecond, as far as the last that has one.
     let by_ms = |what: Then, decimals: usize| {
         let mut counts: Vec<u64> = AFTER_PRESENT[what as usize].iter().map(|c| c.swap(0, Relaxed)).collect();
@@ -364,4 +513,18 @@ pub(crate) fn report(frames: f64) {
         slept_us as f64 / 1e3 / frames,
         if fences.is_empty() { "none signalled".to_owned() } else { fences.join("; ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_places;
+
+    #[test]
+    fn fence_poll_places_read_as_hex_offsets() {
+        assert!(parse_places(None).is_empty());
+        assert!(parse_places(Some("")).is_empty());
+        assert_eq!(parse_places(Some("+0x1a2b")), vec![0x1a2b]);
+        assert_eq!(parse_places(Some("+0x10, 0X20;30 +0x10")), vec![0x10, 0x20, 0x30]);
+        assert_eq!(parse_places(Some("zz, +0x40")), vec![0x40]);
+    }
 }

@@ -142,6 +142,8 @@ pub(crate) fn set(this: This, value: u64) {
     });
     drop(waiters);
     fence.changed.notify_all();
+    // A title thread that polls the value with `Sleep` looks again.
+    crate::framewaits::moved();
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);

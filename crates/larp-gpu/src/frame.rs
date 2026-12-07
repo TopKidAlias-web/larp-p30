@@ -142,7 +142,7 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
+    if catches_up(tick, last(kind).load(Ordering::Relaxed), wait, limit, polls_catch_up()) {
         tick -= 1;
         wait = Duration::ZERO;
     }
@@ -189,6 +189,40 @@ pub(crate) extern "system" fn wait(
     hr
 }
 
+/// Whether a wait ends at once, on the tick that passed since the last wait
+/// for its kind ended (`tick` being the next one, `last` the one that wait
+/// ended on). A blocking wait does (its time-out reaches the next tick).
+/// A poll, whose time-out ends before the next tick, does too with
+/// `polls` ([`polls_catch_up`]); without it a poll sleeps its whole
+/// time-out and times out though the event it polls for has happened.
+fn catches_up(tick: u64, last: u64, wait: Duration, limit: Duration, polls: bool) -> bool {
+    (limit >= wait || polls) && tick > last + 1
+}
+
+/// `LARP_FRAME_POLL_CATCHUP` (a switch, off by default): a poll for a frame
+/// event (a wait whose time-out is shorter than the time to the clock's
+/// next tick: the title's submit thread's poll of the origin event at the
+/// start of each frame) ends at once with the event when a tick has passed
+/// since the last wait for that event ended, as a blocking wait already
+/// does. Off, such a poll sleeps for its time-out and times out, and the
+/// title starts the frame on the time-out (its token on time-out), the
+/// sleep spent on the thread that submits. On the console the event has
+/// happened at that tick and the poll returns it; the frame count, the
+/// tokens and the ticks taken are as before.
+fn polls_catch_up() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FRAME_POLL_CATCHUP");
+        if on {
+            tracing::info!(
+                "frame events: a poll ends at once on a tick that passed since the last wait for its event \
+                 (LARP_FRAME_POLL_CATCHUP)"
+            );
+        }
+        on
+    })
+}
+
 /// Device method: no statistics are kept, so none are returned.
 pub(crate) extern "system" fn statistics(
     _: This,
@@ -202,4 +236,36 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, catches_up};
+
+    const TICK: Duration = Duration::from_micros(16_667);
+
+    #[test]
+    fn a_blocking_wait_catches_up_on_a_passed_tick_either_way() {
+        let wait = Duration::from_millis(5);
+        assert!(catches_up(12, 10, wait, TICK, false));
+        assert!(catches_up(12, 10, wait, TICK, true));
+    }
+
+    #[test]
+    fn a_poll_catches_up_only_with_the_switch() {
+        let (wait, limit) = (Duration::from_millis(9), Duration::from_millis(2));
+        assert!(!catches_up(12, 10, wait, limit, false));
+        assert!(catches_up(12, 10, wait, limit, true));
+        // A time-out of 0, the shortest poll.
+        assert!(catches_up(12, 10, wait, Duration::ZERO, true));
+    }
+
+    #[test]
+    fn no_wait_catches_up_without_a_passed_tick() {
+        let wait = Duration::from_millis(9);
+        for polls in [false, true] {
+            assert!(!catches_up(11, 10, wait, TICK, polls), "the next tick is the next one");
+            assert!(!catches_up(11, 10, wait, Duration::ZERO, polls));
+        }
+    }
 }

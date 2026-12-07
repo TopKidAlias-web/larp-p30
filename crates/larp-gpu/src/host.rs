@@ -1960,6 +1960,87 @@ pub(crate) fn background_thread(apart: bool) {
     }
 }
 
+/// The priority `LARP_CHAIN_PRIORITY` asks for the threads that stand in
+/// the title's frame chain ([`chain_thread`]), as `SetThreadPriority`
+/// takes it: `above` (`THREAD_PRIORITY_ABOVE_NORMAL`, 1) or `highest`
+/// (`THREAD_PRIORITY_HIGHEST`, 2); `None` when unset (the default) or any
+/// other word, which leaves their priority as the system gives it.
+fn chain_priority_from(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    match larp_core::switch::word_in("LARP_CHAIN_PRIORITY", value, &["above", "highest"]) {
+        Some("above") => Some(1),
+        Some("highest") => Some(2),
+        _ => None,
+    }
+}
+
+/// `LARP_CHAIN_PRIORITY`, read once ([`chain_priority_from`]).
+fn chain_priority() -> Option<i32> {
+    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let priority = chain_priority_from(std::env::var_os("LARP_CHAIN_PRIORITY").as_deref());
+        if let Some(priority) = priority {
+            tracing::info!(
+                priority,
+                "thread priority: the relay, its helper, the lander and the memory value watcher run above the \
+                 normal priority (LARP_CHAIN_PRIORITY)"
+            );
+        }
+        priority
+    })
+}
+
+/// [`frame_thread`] for a thread of the layer's that the title's frame
+/// waits on: the relay (it sets the fences the title signalled on a queue,
+/// and stores the bottom-of-pipe writes, once the card has run the work
+/// before them; the title's render thread spins on a fence's memory with
+/// `Sleep(0)` until then), the helper that sends what queues held once a
+/// landing met their waits, the watcher of the memory value a queue stands
+/// at (the title's CPU gate word: the frame's graphics lists wait for it),
+/// and the lander (it gives landed lists back, which the title's next
+/// lists are made from). Each blocks most of the time and runs briefly
+/// when woken.
+///
+/// They are bound where the title's threads run ([`frame_thread`]), and
+/// at the normal priority a woken one waits for a processor behind the
+/// title's busy threads (its recording threads, its job workers), while
+/// the title's thread that waits for it spins. With `LARP_CHAIN_PRIORITY`
+/// ([`chain_priority`]) each runs above the normal priority, so its wake
+/// takes a processor at once. Nothing they do or order changes; only when
+/// they run.
+pub(crate) fn chain_thread() {
+    frame_thread();
+    if let Some(priority) = chain_priority() {
+        // SAFETY: the calling thread's own pseudo handle.
+        let set = unsafe {
+            windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::System::Threading::GetCurrentThread(),
+                windows::Win32::System::Threading::THREAD_PRIORITY(priority),
+            )
+        };
+        if let Err(e) = set {
+            tracing::warn!(error = %e, priority, "thread priority: not set for a thread of the frame chain (LARP_CHAIN_PRIORITY)");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chain_priority_tests {
+    use super::chain_priority_from;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_chain_priority_is_off_unless_a_word_asks_for_it() {
+        let read = |v: &str| chain_priority_from(Some(OsStr::new(v)));
+        assert_eq!(chain_priority_from(None), None, "unset");
+        assert_eq!(read(""), None);
+        assert_eq!(read("above"), Some(1));
+        assert_eq!(read(" Highest\r"), Some(2));
+        for other in ["1", "on", "time-critical", "normal"] {
+            assert_eq!(read(other), None, "{other:?}");
+        }
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -6224,7 +6305,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
-    frame_thread();
+    chain_thread();
     loop {
         let landed = {
             let mut line = line();
@@ -6246,7 +6327,7 @@ fn lander() {
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
-    frame_thread();
+    chain_thread();
     loop {
         {
             let mut line = line();
@@ -6334,7 +6415,7 @@ struct RelayFetch {
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
 fn relay_worker() {
-    frame_thread();
+    chain_thread();
     let Some(host) = host() else {
         return;
     };
