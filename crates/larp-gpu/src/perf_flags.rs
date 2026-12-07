@@ -57,9 +57,54 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// An opt-in switch (default off): on only for `1`, `on`, `true` or `yes`
+/// (trimmed, any case). Read once; logged at its first use.
+#[inline]
+pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = opt_in(std::env::var_os(var).as_deref());
+        tracing::info!(on, "perf: {label} ({var}, opt-in)");
+        on
+    })
+}
+
+/// Whether an opt-in switch's value turns it on.
+fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value.and_then(|v| v.to_str()).map(str::trim).is_some_and(|v| {
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// `LARP_STEP_PLAN_SKIP=1`: a list's submission-time steps skip the card
+/// plan's per-step lookup when the submission planned nothing for the card
+/// (`crate::host`'s `run_deferred`).
+#[inline]
+pub(crate) fn step_plan_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_STEP_PLAN_SKIP", "skip empty card-plan lookups per step")
+}
+
+/// `LARP_ASK_SPANS_AT_RECORD=1`: each host list keeps, as it records, the
+/// span of its refreshes per host copy, and the submission's one
+/// write-watch asking takes those spans instead of walking every step.
+#[inline]
+pub(crate) fn ask_spans_at_record() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_ASK_SPANS_AT_RECORD", "refresh spans kept at record time for the write-watch asking")
+}
+
+/// `LARP_PIPELINE_NAME_ONCE=1`: a bind notes its pipeline's name only at
+/// the list's first hold of that pipeline, and holds the pipeline and its
+/// root signature under one lock.
+#[inline]
+pub(crate) fn pipeline_name_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_PIPELINE_NAME_ONCE", "pipeline name noted once per list")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, opt_in};
     use std::ffi::OsStr;
 
     #[test]
@@ -68,6 +113,18 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("1"))));
         assert!(flag_on(Some(OsStr::new("on"))));
         assert!(flag_on(Some(OsStr::new(""))));
+    }
+
+    #[test]
+    fn opt_in_switches_are_off_unless_asked_for() {
+        assert!(!opt_in(None));
+        for v in ["", "0", "off", "no", "2", "enable"] {
+            assert!(!opt_in(Some(OsStr::new(v))), "{v:?} should leave the switch off");
+        }
+        for v in ["1", "on", "ON", "true", "Yes", " 1 ", "1
+"] {
+            assert!(opt_in(Some(OsStr::new(v))), "{v:?} should turn the switch on");
+        }
     }
 
     #[test]
