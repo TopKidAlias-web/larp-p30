@@ -62,6 +62,20 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
+    // flags & 4: the backdrop behind a 16:9 interface on a wider screen: the
+    // plane blurred and darkened, opaque, filling the screen.
+    if ((flags & 4u) != 0u) {
+        float3 sum = 0.0;
+        float weight = 0.0;
+        [unroll] for (int y = -3; y <= 3; y++) {
+            [unroll] for (int x = -3; x <= 3; x++) {
+                float w = exp(-0.18 * float(x * x + y * y));
+                sum += plane.SampleLevel(stretch, c.uv + float2(x, y) * float2(0.006, 0.0107), 0).rgb * w;
+                weight += w;
+            }
+        }
+        return float4(sum / weight * 0.45, 1.0);
+    }
     float4 col = plane.Sample(stretch, c.uv);
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
@@ -339,6 +353,11 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+fn backdrop_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LOADING_16_9").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")))
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -398,6 +417,27 @@ pub(crate) fn record(
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
                 let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                // `LARP_LOADING_16_9`: no black sides beside a 16:9 interface
+                // (the loading screens' stage): the plane blurred and darkened,
+                // widened to fill the screen, drawn under it first.
+                if backdrop_on() && !hdr && width < vp.Width - 1.0 {
+                    let backdrop = [exposure_mul.to_bits(), paper_white.to_bits(), flags | 4];
+                    list.SetGraphicsRoot32BitConstants(1, backdrop.len() as u32, backdrop.as_ptr().cast(), 0);
+                    let height = vp.Width * 9.0 / 16.0;
+                    let cover = D3D12_VIEWPORT {
+                        TopLeftX: vp.TopLeftX,
+                        TopLeftY: vp.TopLeftY + (vp.Height - height) * 0.5,
+                        Width: vp.Width,
+                        Height: height,
+                        ..vp
+                    };
+                    list.OMSetRenderTargets(1, Some(&target), false, None);
+                    list.RSSetViewports(&[cover]);
+                    list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+                    list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+                    list.DrawInstanced(3, 1, 0, 0);
+                    list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+                }
                 vp.TopLeftX += (vp.Width - width) * 0.5;
                 vp.Width = width;
             }

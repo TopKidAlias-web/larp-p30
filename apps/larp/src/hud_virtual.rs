@@ -13,6 +13,11 @@ static RECREATE_UI: AtomicU8 = AtomicU8::new(0);
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
+/// Render frames begun ([`frame_begins`]): the loading screens' 16:9 stage is
+/// asked for only once the title has run this many, never during its start
+/// (a reset asked for before its interface existed crashed it).
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+const LOADING_STAGE_AFTER_FRAMES: u64 = 600;
 
 pub fn stage_address() -> Option<usize> {
     match STAGE_ADDRESS.load(Ordering::Acquire) {
@@ -44,7 +49,10 @@ fn requested_stage() -> Option<((u32, u32), (u32, u32))> {
     // `LARP_LOADING_16_9=1`: the authored 16:9 stage while a loading screen
     // shows, so its full-screen picture is not widened and cropped; the
     // wide stage again once the player is in the world.
-    if loading_16_9() && larp_hle::mousehook::loading_screen() {
+    if loading_16_9()
+        && FRAMES.load(Ordering::Relaxed) >= LOADING_STAGE_AFTER_FRAMES
+        && larp_hle::mousehook::loading_screen()
+    {
         return Some(((3840, 2160), output));
     }
     Some((stage, output))
@@ -64,6 +72,7 @@ fn loading_16_9() -> bool {
 /// Request the reset only from the render thread, before its first test at
 /// frame end, just like a change of upscaler.
 pub fn frame_begins() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
     let request = RESET_REQUEST.load(Ordering::Acquire);
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
