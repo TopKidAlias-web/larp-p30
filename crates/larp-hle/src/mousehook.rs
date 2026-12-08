@@ -281,6 +281,10 @@ static HUD_LOG: LazyLock<bool> = LazyLock::new(|| {
 });
 static HUD_LOG_LAST_US: AtomicU64 = AtomicU64::new(0);
 static HUD_SHOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Every HUD entry's raw state `(hash, standard, state byte, gate word, visibility word)`
+/// at the last look, for the wide log (any field change is logged).
+static HUD_RAW: Mutex<Vec<(u32, bool, u8, u16, u32)>> = Mutex::new(Vec::new());
+static HUD_PLAY: Mutex<Option<[u8; 5]>> = Mutex::new(None);
 
 /// Whether the title is in play: no frontend, pause or system pause, and a player.
 unsafe fn in_play(base: usize) -> bool {
@@ -326,18 +330,61 @@ fn log_hud_changes() {
     }
     HUD_LOG_LAST_US.store(now, Ordering::Relaxed);
     let mut shown = Vec::new();
+    let mut raw = Vec::new();
     // SAFETY: `BASE` is set only for the known build; each entry is read through checked pointers.
     unsafe {
-        if !in_play(base) {
-            return;
+        // The play flags (frontend, user pause, menu pause, system pause, player present), logged on change.
+        let play = [
+            *((base + UI_FRONTEND_ACTIVE) as *const u8),
+            *((base + USER_PAUSE) as *const u8),
+            *((base + MENU_PAUSE) as *const u8),
+            *((base + SYS_PAUSE) as *const u8),
+            u8::from(((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0),
+        ];
+        {
+            let mut last = HUD_PLAY.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != Some(play) {
+                tracing::info!(frontend = play[0], user_pause = play[1], menu_pause = play[2], sys_pause = play[3], player = play[4], "hud log (LARP_HUD_LOG): play flags changed");
+                *last = Some(play);
+            }
         }
         let Some((entries, count)) = hud_table(base) else { return };
         for i in 0..count {
-            let hash = ((entries + (i * 16) as u64) as *const u32).read_unaligned();
+            let entry = entries + (i * 16) as u64;
+            let hash = (entry as *const u32).read_unaligned();
             if hud_comp_visible(base, entries, count, hash) {
                 shown.push(hash);
             }
+            let comp = ((entry + 8) as *const u64).read_unaligned();
+            if !ptr_ok(comp) {
+                continue;
+            }
+            let vtbl = (comp as *const u64).read_unaligned();
+            let standard = ptr_ok(vtbl)
+                && ((vtbl + 0x28) as *const u64).read_unaligned() == (base + HUD_STD_STATE_VFN) as u64;
+            let state = ((comp + 0x3a) as *const u8).read();
+            let gate = ((comp + 0x38) as *const u16).read_unaligned();
+            let vis = ((comp + 0x34) as *const u32).read_unaligned();
+            raw.push((hash, standard, state, gate, vis));
         }
+    }
+    {
+        let mut last = HUD_RAW.lock().unwrap_or_else(|e| e.into_inner());
+        if !last.is_empty() {
+            let changed: Vec<String> = raw
+                .iter()
+                .filter(|r| !last.contains(r))
+                .map(|&(h, std_, st, g, v)| format!("{h:#010x} std={std_} state={st} gate={g:#x} vis={v:#x}"))
+                .collect();
+            if !changed.is_empty() && changed.len() <= 40 {
+                tracing::info!(?changed, entries = raw.len(), "hud log (LARP_HUD_LOG): raw entries changed");
+            } else if !changed.is_empty() {
+                tracing::info!(count = changed.len(), entries = raw.len(), "hud log (LARP_HUD_LOG): many raw entries changed");
+            }
+        } else {
+            tracing::info!(entries = raw.len(), "hud log (LARP_HUD_LOG): first raw table look");
+        }
+        *last = raw;
     }
     let mut last = HUD_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     let added: Vec<String> = shown.iter().filter(|h| !last.contains(h)).map(|h| format!("{h:#010x}")).collect();
