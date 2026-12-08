@@ -1246,6 +1246,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    if buries_in_place() {
+        bury_in_place(finished);
+        return;
+    }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1297,6 +1301,120 @@ fn bury(finished: u64) {
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
     drop(release_done);
+}
+
+/// `LARP_BURY_IN_PLACE` (a switch, off by default): [`bury`] takes what is
+/// done out of the retired lists where they lie ([`take_done`]) instead of
+/// moving every entry, done or not, into two new lists each submission. The
+/// same entries are dropped, in the same order, at the same point; the ones
+/// kept stay in their order. `bury` runs on the submitting thread.
+fn buries_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_BURY_IN_PLACE");
+        if on {
+            tracing::info!("retired objects: finished ones are taken out in place, without rebuilding the lists (LARP_BURY_IN_PLACE)");
+        }
+        on
+    })
+}
+
+/// Moves the entries of `list` whose submission (`at`) is at most
+/// `finished` to the end of `out`, in their order; the others stay in
+/// `list`, in theirs. As `partition` would, without new lists.
+fn take_done<T>(list: &mut Vec<T>, finished: u64, at: impl Fn(&T) -> u64, out: &mut Vec<T>) {
+    if list.iter().all(|e| at(e) > finished) {
+        return;
+    }
+    out.extend(list.extract_if(.., |e| at(e) <= finished));
+}
+
+/// [`bury`] with `LARP_BURY_IN_PLACE`: the same drops, in the same order,
+/// with the same hand-off of the release-only ones to `larp-reaper`.
+fn bury_in_place(finished: u64) {
+    thread_local! {
+        /// The done entries of [`RETIRED`], kept between calls so that its
+        /// buffer is reused; emptied (dropped) before each return.
+        static DONE: std::cell::RefCell<Vec<(u64, Retired)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let reused = DONE.try_with(|done| {
+        let Ok(mut done) = done.try_borrow_mut() else { return false };
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            take_done(&mut retired, finished, |e| e.0, &mut done);
+        }
+        // The drops, with no lock held, in order.
+        done.clear();
+        true
+    });
+    if reused != Ok(true) {
+        let mut done = Vec::new();
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            take_done(&mut retired, finished, |e| e.0, &mut done);
+        }
+        drop(done);
+    }
+    let mut release_done: Vec<ReleaseEntry> = Vec::new();
+    {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            return;
+        }
+        take_done(&mut retired, finished, |e| e.0, &mut release_done);
+    }
+    if release_done.is_empty() {
+        return;
+    }
+    let batch_bytes = release_done.iter().fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+    if crate::perf_flags::opt_release_held()
+        && batch_bytes <= REAPER_BYTE_BUDGET
+        && let Some(tx) = reaper_tx()
+    {
+        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
+        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
+            if let Err(
+                std::sync::mpsc::TrySendError::Full((bytes, batch))
+                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
+            ) = tx.try_send((batch_bytes, release_done))
+            {
+                if bytes != 0 {
+                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                }
+                drop(batch);
+            }
+            return;
+        }
+        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+    }
+    drop(release_done);
+}
+
+#[cfg(test)]
+mod bury_tests {
+    use super::take_done;
+
+    #[test]
+    fn take_done_is_partition_without_new_lists() {
+        let mut seed = 12345u64;
+        for round in 0..300 {
+            let n = round % 40;
+            let list: Vec<(u64, u32)> = (0..n)
+                .map(|i| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 33) % 20, i as u32)
+                })
+                .collect();
+            let finished = (round as u64) % 22;
+            let (want_done, want_keep): (Vec<_>, Vec<_>) = list.clone().into_iter().partition(|e| e.0 <= finished);
+            let mut keep = list.clone();
+            let mut done = vec![(99, 999)];
+            take_done(&mut keep, finished, |e| e.0, &mut done);
+            assert_eq!(done[0], (99, 999), "appends");
+            assert_eq!(&done[1..], &want_done[..]);
+            assert_eq!(keep, want_keep);
+        }
+    }
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
