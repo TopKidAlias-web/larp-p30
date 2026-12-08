@@ -254,6 +254,21 @@ fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -
 /// Measured at 5120x1440 on the 7680x2160 stage: the title's point is
 /// 1.5 x mouse - 1920, which this conversion inverts exactly.
 fn convert_map_point(at: u64, what: &'static str) {
+    convert_map_point_with(at, what, map_stage_to_output);
+}
+
+/// The centered authored point placed on the whole wide stage (its pixels,
+/// not the output's): the world-point routine a waypoint takes measures there.
+/// Fed output pixels it put the waypoint at two thirds of the mouse's x.
+fn map_stage_to_full_stage(point: [f32; 2], stage: (u32, u32), _output: (u32, u32)) -> [f32; 2] {
+    let (sw, sh) = (stage.0 as f32, stage.1 as f32);
+    let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
+    let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
+    let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
+    [point[0] * scale + ox, point[1] * scale + oy]
+}
+
+fn convert_map_point_with(at: u64, what: &'static str, convert: fn([f32; 2], (u32, u32), (u32, u32)) -> [f32; 2]) {
     let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
     let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
         .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
@@ -261,7 +276,7 @@ fn convert_map_point(at: u64, what: &'static str) {
     let point = at as *mut f32;
     // SAFETY: a validated pointer to the call's two-float stack copy.
     let raw = unsafe { [point.read(), point.add(1).read()] };
-    let converted = map_stage_to_output(raw, stage, output);
+    let converted = convert(raw, stage, output);
     {
         static LAST_US: AtomicU64 = AtomicU64::new(0);
         let now = now_us();
@@ -283,7 +298,7 @@ unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
 /// The world point under the cursor (`0x2324f00` → `0x2a7eb60`, its copy in
 /// rdx): where a waypoint goes.
 unsafe extern "C" fn map_world_point_coordinates(regs: *mut Regs) {
-    convert_map_point(unsafe { (*regs).rdx }, "world point");
+    convert_map_point_with(unsafe { (*regs).rdx }, "world point", map_stage_to_full_stage);
 }
 
 /// A click's pick under the cursor (`0x23241d0` → `0x2324400`, its copy in
@@ -1296,6 +1311,12 @@ mod tests {
         ui.push(Press::RightTrigger, 10);
         assert_eq!(ui.pulses.len(), 1);
         assert_eq!(ui.pulses[0].start_us, 10);
+    }
+
+    #[test]
+    fn the_world_point_is_measured_on_the_whole_wide_stage() {
+        assert_eq!(map_stage_to_full_stage([0.0, 0.0], (7680, 2160), (5120, 1440)), [1920.0, 0.0]);
+        assert_eq!(map_stage_to_full_stage([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [3840.0, 1080.0]);
     }
 
     #[test]
