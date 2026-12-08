@@ -122,6 +122,21 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec()
 }
 
+/// `LARP_MOUSE_STICK_ECHO=1`: while the direct camera is live the mouse also drives the
+/// right stick (quick-time events, minigames, target switching read it), and the look
+/// camera takes only the mouse's own motion, so the stick does not turn it a second time.
+static STICK_ECHO: LazyLock<bool> = LazyLock::new(|| {
+    let on = std::env::var("LARP_MOUSE_STICK_ECHO").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+    if on {
+        tracing::info!("mouse camera: the mouse also drives the right stick; the camera ignores the stick (LARP_MOUSE_STICK_ECHO)");
+    }
+    on
+});
+
+pub fn stick_echo() -> bool {
+    BASE.load(Ordering::Relaxed) != 0 && *STICK_ECHO
+}
+
 /// Whether the direct 1:1 mouse camera hook is installed (`LARP_MOUSE_CAMERA=direct`).
 pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
@@ -216,7 +231,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
+    let echo = *STICK_ECHO;
+    if dx == 0 && dy == 0 && !echo {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -236,12 +252,19 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
-            let cur_h = heading_ptr.read_unaligned();
-            let cur_p = pitch_ptr.read_unaligned();
+            // With the stick echo the title's own deltas came from the echoed stick: drop them.
+            let (cur_h, cur_p) = if echo {
+                (0.0, 0.0)
+            } else {
+                (heading_ptr.read_unaligned(), pitch_ptr.read_unaligned())
+            };
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, as a stick that moved.
             let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+            if dx == 0 && dy == 0 {
+                return;
+            }
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);

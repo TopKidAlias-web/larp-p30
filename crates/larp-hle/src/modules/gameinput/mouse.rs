@@ -3063,7 +3063,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_y = stronger(left_y, my);
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
-        (0.0, 0.0)
+        if crate::mousehook::stick_echo() {
+            smooth_mouse_stick(dx, dy, sens, invert_y)
+        } else {
+            (0.0, 0.0)
+        }
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
         (0.0, 0.0)
