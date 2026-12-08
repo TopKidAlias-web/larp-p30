@@ -13,19 +13,15 @@ static RECREATE_UI: AtomicU8 = AtomicU8::new(0);
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
-/// `LARP_LOADING_16_9`: the title starts on the authored 16:9 stage (its
-/// start and first loading screens whole, nothing reset while it starts:
-/// a reset asked for during the start or its loading crashed it, twice) and
-/// takes the wide stage once, after the player has been in the world for
-/// [`IN_WORLD_FOR`]; never back (no reset during a later load).
-static IN_WORLD: AtomicBool = AtomicBool::new(false);
-static PLAYER_SINCE_US: AtomicU64 = AtomicU64::new(0);
-const IN_WORLD_FOR: std::time::Duration = std::time::Duration::from_secs(8);
-
-fn now_us() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
-}
+/// `LARP_LOADING_16_9`: while a loading screen shows, the title's layout
+/// reads the 16:9 size while its surfaces stay those built for the wide
+/// stage: no reset (every reset of the stage crashed the title or left the
+/// screen black). Only once the title has run [`LAYOUT_AFTER_FRAMES`] (its
+/// surfaces built), and given back before any reset rebuilds them.
+static LAYOUT_16_9: AtomicBool = AtomicBool::new(false);
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+static LAYOUT_NOT_BEFORE: AtomicU64 = AtomicU64::new(LAYOUT_AFTER_FRAMES);
+const LAYOUT_AFTER_FRAMES: u64 = 300;
 
 /// The 16:9 stage of the wide one's height.
 fn centered(stage: (u32, u32)) -> (u32, u32) {
@@ -34,7 +30,24 @@ fn centered(stage: (u32, u32)) -> (u32, u32) {
 
 /// The stage the title starts on.
 fn boot_stage(selected: (u32, u32)) -> (u32, u32) {
-    if loading_16_9() { centered(selected) } else { selected }
+    selected
+}
+
+fn write_stage(address: usize, stage: (u32, u32)) {
+    let value = u64::from(stage.0) | u64::from(stage.1) << 32;
+    // SAFETY: the aligned atomic storage lives for the process.
+    unsafe { (*(address as *const AtomicU64)).store(value, Ordering::Release) };
+}
+
+/// Lay the interface out at 16:9 while a loading screen shows (no reset).
+fn loading_layout(address: usize, stage: (u32, u32)) {
+    let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
+    let want = frame >= LAYOUT_NOT_BEFORE.load(Ordering::Relaxed) && larp_hle::mousehook::loading_screen();
+    if want == LAYOUT_16_9.load(Ordering::Relaxed) { return; }
+    write_stage(address, if want { centered(stage) } else { stage });
+    LAYOUT_16_9.store(want, Ordering::Release);
+    larp_hle::modules::d3d12x::set_loading_layout(want);
+    tracing::info!(on = want, frame, "LARP_LOADING_16_9: loading screen layout at 16:9");
 }
 
 pub fn stage_address() -> Option<usize> {
@@ -64,9 +77,6 @@ fn requested_stage() -> Option<((u32, u32), (u32, u32))> {
     let output = OUTPUT.load(Ordering::Acquire);
     let output = (output as u32, (output >> 32) as u32);
     let stage = larp_hle::modules::d3d12x::selected_virtual_size(output)?;
-    if loading_16_9() && !IN_WORLD.load(Ordering::Acquire) {
-        return Some((centered(stage), output));
-    }
     Some((stage, output))
 }
 
@@ -75,7 +85,7 @@ fn loading_16_9() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var("LARP_LOADING_16_9").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
         if on {
-            tracing::info!("LARP_LOADING_16_9: the title starts on the 16:9 stage; the wide one once the player is in the world");
+            tracing::info!("LARP_LOADING_16_9: loading screens laid out at 16:9 on the wide surfaces");
         }
         on
     })
@@ -84,23 +94,13 @@ fn loading_16_9() -> bool {
 /// Request the reset only from the render thread, before its first test at
 /// frame end, just like a change of upscaler.
 pub fn frame_begins() {
-    if loading_16_9() && !IN_WORLD.load(Ordering::Relaxed) {
-        if larp_hle::mousehook::loading_screen() {
-            PLAYER_SINCE_US.store(0, Ordering::Relaxed);
-        } else {
-            let now = now_us();
-            let since = PLAYER_SINCE_US.load(Ordering::Relaxed);
-            if since == 0 {
-                PLAYER_SINCE_US.store(now, Ordering::Relaxed);
-            } else if now - since >= IN_WORLD_FOR.as_micros() as u64 {
-                IN_WORLD.store(true, Ordering::Release);
-                tracing::info!("LARP_LOADING_16_9: the player is in the world; the wide stage from here on");
-            }
-        }
-    }
     let request = RESET_REQUEST.load(Ordering::Acquire);
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
+    if loading_16_9() {
+        loading_layout(address, stage);
+        if LAYOUT_16_9.load(Ordering::Acquire) { return; }
+    }
     if request == 0 { return; }
     let desired = u64::from(stage.0) | u64::from(stage.1) << 32;
     // SAFETY: the aligned atomic storage and the game's reset byte remain
@@ -119,6 +119,14 @@ pub fn resetting() {
     let Some(address) = stage_address() else { return };
     let Some((stage, output)) = requested_stage() else { return };
     if base == 0 { return; }
+    // A reset rebuilds the surfaces from the size: give the wide one back
+    // first, and lay out at 16:9 again only some frames later.
+    if LAYOUT_16_9.swap(false, Ordering::AcqRel) {
+        write_stage(address, stage);
+        larp_hle::modules::d3d12x::set_loading_layout(false);
+        LAYOUT_NOT_BEFORE.store(FRAMES.load(Ordering::Relaxed) + 120, Ordering::Relaxed);
+        tracing::info!("LARP_LOADING_16_9: a reset: the wide layout given back first");
+    }
     let desired = u64::from(stage.0) | u64::from(stage.1) << 32;
     // SAFETY: this callback runs with the title's update thread stopped at
     // its frame boundary. The getter is from the hash-verified title.

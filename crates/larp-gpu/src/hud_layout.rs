@@ -19,6 +19,17 @@ pub fn set_active_virtual_size(stage: (u32, u32)) {
     ACTIVE_STAGE.store(u64::from(stage.0) | u64::from(stage.1) << 32, Ordering::Release);
 }
 
+static LOADING_LAYOUT: AtomicBool = AtomicBool::new(false);
+
+/// The interface is laid out at 16:9 on its wide surfaces (a loading screen).
+pub fn set_loading_layout(on: bool) {
+    LOADING_LAYOUT.store(on, Ordering::Release);
+}
+
+pub fn loading_layout() -> bool {
+    LOADING_LAYOUT.load(Ordering::Acquire)
+}
+
 pub fn active_virtual_size() -> Option<(u32, u32)> {
     let value = ACTIVE_STAGE.load(Ordering::Acquire);
     (value != 0).then_some((value as u32, (value >> 32) as u32))
