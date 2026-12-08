@@ -180,6 +180,48 @@ static UI: Mutex<Ui> = Mutex::new(Ui::new());
 thread_local! {
     /// Calls of the `MapCam` getter under way on this thread: their real return.
     static MAP_CAM_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// Calls of the cursor's normalized getter under way: (real return, map
+    /// cursor object, out pointer).
+    static NORM_CALLS: RefCell<Vec<(u64, u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `0x2324330(cursor, out)`: the cursor's position over the stage's size,
+/// which a press (the waypoint) uses. On a wide stage the stored position is
+/// relative to the centered authored box, so the fraction came out a quarter
+/// of the screen to the left; it is replaced by the fraction of the output
+/// under the drawn cursor.
+const MAP_CURSOR_NORM_GETTER: usize = 0x0232_4330;
+const MAP_CURSOR_NORM_GETTER_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30]; // push rsi; push rdi; push rbx; sub rsp, 0x30
+static NORM_AFTER: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn map_cursor_norm_entered(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved volatile registers and stack return slot.
+    let regs = unsafe { &mut *regs };
+    let after = NORM_AFTER.load(Ordering::Relaxed);
+    if after == 0 { return; }
+    NORM_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rcx, regs.rdx)));
+    regs.ret = after as u64;
+}
+
+unsafe extern "C" fn map_cursor_norm_returned(_rax: u64, slot: *mut u64) {
+    let Some((ret, cursor, out)) = NORM_CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: `after_code`'s return-address slot on the stack.
+    unsafe { *slot = ret };
+    let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
+    let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
+        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
+    if stage.0 * 9 <= stage.1 * 16 || !ptr_ok(cursor) || !ptr_ok(out) { return; }
+    // SAFETY: the getter's own cursor (it read `+0x140`) and out pointer.
+    unsafe {
+        let raw = ((cursor + 0x140) as *const [f32; 2]).read_unaligned();
+        let was = (out as *const [f32; 2]).read_unaligned();
+        let px = map_stage_to_output(raw, stage, output);
+        let norm = [px[0] / output.0 as f32, px[1] / output.1 as f32];
+        (out as *mut [f32; 2]).write_unaligned(norm);
+        tracing::info!(raw_x = raw[0], raw_y = raw[1], was_x = was[0], was_y = was[1], now_x = norm[0], now_y = norm[1], "map cursor fraction converted (press)");
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1122,6 +1164,20 @@ pub unsafe fn install(base: usize) {
                 Ok(()) => tracing::info!(what, "virtual HUD: map coordinate hook installed"),
                 Err(e) => tracing::warn!(what, error = %e, "virtual HUD: map coordinate hook not placed"),
             }
+        }
+        match callhook::after_stub(map_cursor_norm_returned) {
+            Ok(stub) => {
+                NORM_AFTER.store(stub, Ordering::Relaxed);
+                // SAFETY: the mapped image before title threads start; the prologue is checked.
+                match unsafe { callhook::hook_entry(base + MAP_CURSOR_NORM_GETTER, &MAP_CURSOR_NORM_GETTER_PROLOGUE, map_cursor_norm_entered) } {
+                    Ok(()) => tracing::info!("virtual HUD: map cursor fraction hook installed"),
+                    Err(e) => {
+                        NORM_AFTER.store(0, Ordering::Relaxed);
+                        tracing::warn!(error = %e, "virtual HUD: map cursor fraction hook not placed");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "virtual HUD: no stub for the map cursor fraction"),
         }
     }
     BASE.store(base, Ordering::Release);
