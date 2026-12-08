@@ -2643,11 +2643,14 @@ fn eval_buttons(
     // enables/disables Auto Drive as prompted on screen.
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    // While the radio wheel is held at the wheel, Shift / Ctrl press their
+    // pad buttons again (the wheel's prompts name them: Shift turns the radio off).
+    let radio_wheel_held = in_vehicle && any_bound_vk_held(keys, mb, &cfg.radio_vks);
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && lean_key(vk))
+            !(driving && !radio_wheel_held && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
