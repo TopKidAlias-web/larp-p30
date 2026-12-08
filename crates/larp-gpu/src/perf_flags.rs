@@ -102,6 +102,29 @@ pub(crate) fn pipeline_name_once() -> bool {
     env_opt_in(&ON, "LARP_PIPELINE_NAME_ONCE", "pipeline name noted once per list")
 }
 
+/// `LARP_STEP_SUMMARY=1`: each host list keeps, as its steps are pushed, a
+/// summary of them (a step that may write title memory anywhere, the title
+/// ranges its CPU steps read or write, joined at the list's close, where its
+/// shader-write declarations are, and per host copy the span it refreshes),
+/// and the submission's checks against the flights in the air
+/// (`crate::host`'s `late_blocked`, `plan_card_order`, `stale_under_flights`)
+/// and its declared writes (`declared_writes`) read the summary instead of
+/// walking every step of every list where the summary decides.
+#[inline]
+pub(crate) fn step_summary() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_STEP_SUMMARY", "per-list step summaries kept at record time for the submission's checks")
+}
+
+/// `LARP_BATCH_LAST_HIT=1`: a submission's refresh batch (`crate::host`'s
+/// `Batch`) remembers the host copy it was last given and finds it again
+/// without its index map (consecutive refreshes are mostly of one copy).
+#[inline]
+pub(crate) fn batch_last_hit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_BATCH_LAST_HIT", "refresh batch remembers its last copy")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{flag_on, opt_in};
