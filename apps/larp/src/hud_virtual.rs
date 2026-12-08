@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Decoder, DecoderOptions};
 use larp_pe::ImageInfo;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Shared pair read by the title's UI references and its settings copy.
 /// It is published only after the title's references have been patched.
@@ -13,11 +13,29 @@ static RECREATE_UI: AtomicU8 = AtomicU8::new(0);
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
-/// Render frames begun ([`frame_begins`]): the loading screens' 16:9 stage is
-/// asked for only once the title has run this many, never during its start
-/// (a reset asked for before its interface existed crashed it).
-static FRAMES: AtomicU64 = AtomicU64::new(0);
-const LOADING_STAGE_AFTER_FRAMES: u64 = 600;
+/// `LARP_LOADING_16_9`: the title starts on the authored 16:9 stage (its
+/// start and first loading screens whole, nothing reset while it starts:
+/// a reset asked for during the start or its loading crashed it, twice) and
+/// takes the wide stage once, after the player has been in the world for
+/// [`IN_WORLD_FOR`]; never back (no reset during a later load).
+static IN_WORLD: AtomicBool = AtomicBool::new(false);
+static PLAYER_SINCE_US: AtomicU64 = AtomicU64::new(0);
+const IN_WORLD_FOR: std::time::Duration = std::time::Duration::from_secs(8);
+
+fn now_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// The 16:9 stage of the wide one's height.
+fn centered(stage: (u32, u32)) -> (u32, u32) {
+    ((f64::from(stage.1) * 16.0 / 9.0).round() as u32, stage.1)
+}
+
+/// The stage the title starts on.
+fn boot_stage(selected: (u32, u32)) -> (u32, u32) {
+    if loading_16_9() { centered(selected) } else { selected }
+}
 
 pub fn stage_address() -> Option<usize> {
     match STAGE_ADDRESS.load(Ordering::Acquire) {
@@ -46,14 +64,8 @@ fn requested_stage() -> Option<((u32, u32), (u32, u32))> {
     let output = OUTPUT.load(Ordering::Acquire);
     let output = (output as u32, (output >> 32) as u32);
     let stage = larp_hle::modules::d3d12x::selected_virtual_size(output)?;
-    // `LARP_LOADING_16_9=1`: the authored 16:9 stage while a loading screen
-    // shows, so its full-screen picture is not widened and cropped; the
-    // wide stage again once the player is in the world.
-    if loading_16_9()
-        && FRAMES.load(Ordering::Relaxed) >= LOADING_STAGE_AFTER_FRAMES
-        && larp_hle::mousehook::loading_screen()
-    {
-        return Some(((3840, 2160), output));
+    if loading_16_9() && !IN_WORLD.load(Ordering::Acquire) {
+        return Some((centered(stage), output));
     }
     Some((stage, output))
 }
@@ -63,7 +75,7 @@ fn loading_16_9() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var("LARP_LOADING_16_9").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
         if on {
-            tracing::info!("LARP_LOADING_16_9: loading screens use the 16:9 stage");
+            tracing::info!("LARP_LOADING_16_9: the title starts on the 16:9 stage; the wide one once the player is in the world");
         }
         on
     })
@@ -72,7 +84,20 @@ fn loading_16_9() -> bool {
 /// Request the reset only from the render thread, before its first test at
 /// frame end, just like a change of upscaler.
 pub fn frame_begins() {
-    FRAMES.fetch_add(1, Ordering::Relaxed);
+    if loading_16_9() && !IN_WORLD.load(Ordering::Relaxed) {
+        if larp_hle::mousehook::loading_screen() {
+            PLAYER_SINCE_US.store(0, Ordering::Relaxed);
+        } else {
+            let now = now_us();
+            let since = PLAYER_SINCE_US.load(Ordering::Relaxed);
+            if since == 0 {
+                PLAYER_SINCE_US.store(now, Ordering::Relaxed);
+            } else if now - since >= IN_WORLD_FOR.as_micros() as u64 {
+                IN_WORLD.store(true, Ordering::Release);
+                tracing::info!("LARP_LOADING_16_9: the player is in the world; the wide stage from here on");
+            }
+        }
+    }
     let request = RESET_REQUEST.load(Ordering::Acquire);
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
@@ -160,8 +185,8 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     let info = ImageInfo::parse(original)?;
     let memory = larp_loader::near_data(base, 16)?;
     ensure!(memory % std::mem::align_of::<AtomicU64>() == 0, "unaligned HUD size storage");
-    let (virtual_width, virtual_height) = larp_hle::modules::d3d12x::selected_virtual_size(output)
-        .context("HUD dimensions exceed supported texture limits")?;
+    let (virtual_width, virtual_height) = boot_stage(larp_hle::modules::d3d12x::selected_virtual_size(output)
+        .context("HUD dimensions exceed supported texture limits")?);
     // SAFETY: near_data gives this process a fresh aligned writable allocation.
     unsafe { (memory as *mut AtomicU64).write(AtomicU64::new(u64::from(virtual_width) | (u64::from(virtual_height) << 32))) };
     let mut changes = Vec::with_capacity(REFERENCES.len());
