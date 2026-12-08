@@ -810,7 +810,19 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
+    (w > 0 && h > 0).then(|| stage_norm(x, y, w, h))
+}
+
+/// On a window wider than 16:9 the title draws its map cursor at
+/// `left + n * width`: its 0 is the left side of a centered 16:9 box and one
+/// unit is the whole window's width. Measured at 5120x1440 with the wide
+/// stage: n 0.2617 drew the cursor at x 2620, n 0.0348 at about 1490, n 0 at
+/// 1280 (a plain `x / width` put the cursor 1280 px right of the mouse). A
+/// window position is inverted through that; left of the box n runs below 0.
+fn stage_norm(x: i32, y: i32, w: i32, h: i32) -> [f32; 2] {
+    let (w, h) = (w as f32, h as f32);
+    let left = (w - (h * 16.0 / 9.0).min(w)) * 0.5;
+    [((x as f32 - left) / w).clamp(-left / w, 1.0 - left / w), (y as f32 / h).clamp(0.0, 1.0)]
 }
 
 
@@ -1184,6 +1196,15 @@ mod tests {
         ui.push(Press::RightTrigger, 10);
         assert_eq!(ui.pulses.len(), 1);
         assert_eq!(ui.pulses[0].start_us, 10);
+    }
+
+    #[test]
+    fn a_wide_window_inverts_the_titles_cursor_placement() {
+        assert_eq!(stage_norm(1280, 0, 5120, 1440), [0.0, 0.0]);
+        assert_eq!(stage_norm(2560, 720, 5120, 1440), [0.25, 0.5]);
+        assert_eq!(stage_norm(0, 1440, 5120, 1440), [-0.25, 1.0]);
+        assert_eq!(stage_norm(5120, 0, 5120, 1440), [0.75, 0.0]);
+        assert_eq!(stage_norm(1280, 720, 2560, 1440), [0.5, 0.5]);
     }
 
     #[test]

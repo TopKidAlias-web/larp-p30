@@ -41,7 +41,24 @@ fn requested_stage() -> Option<((u32, u32), (u32, u32))> {
     let output = OUTPUT.load(Ordering::Acquire);
     let output = (output as u32, (output >> 32) as u32);
     let stage = larp_hle::modules::d3d12x::selected_virtual_size(output)?;
+    // `LARP_LOADING_16_9=1`: the authored 16:9 stage while a loading screen
+    // shows, so its full-screen picture is not widened and cropped; the
+    // wide stage again once the player is in the world.
+    if loading_16_9() && larp_hle::mousehook::loading_screen() {
+        return Some(((3840, 2160), output));
+    }
     Some((stage, output))
+}
+
+fn loading_16_9() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LOADING_16_9").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("LARP_LOADING_16_9: loading screens use the 16:9 stage");
+        }
+        on
+    })
 }
 
 /// Request the reset only from the render thread, before its first test at

@@ -321,6 +321,14 @@ unsafe fn in_play(base: usize) -> bool {
     }
 }
 
+/// Whether the title shows a loading screen (or its start screens): no
+/// local player yet. `false` before [`install`] found the known build.
+pub fn loading_screen() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: `BASE` is set only for the known build; the RVA lies in its `.data`.
+    base != 0 && unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() } == 0
+}
+
 /// Whether a quick-time event's HUD component (`LARP_QTE_HUD`) is shown in play.
 pub fn qte_active() -> bool {
     let base = BASE.load(Ordering::Acquire);
