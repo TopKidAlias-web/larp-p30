@@ -285,6 +285,75 @@ fn labels_for(
         .collect()
 }
 
+/// A rounded rectangle from `(x0, y0)` to `(x1, y1)` with corner radius `r`,
+/// clockwise on screen (y down), as [`cap`] draws its square.
+fn rounded(x0: i32, y0: i32, x1: i32, y1: i32, r: i32) -> Contour {
+    let point = |x, y| Point { x, y };
+    let corner = |cx, cy, x, y| Edge::Curve {
+        control: point(cx, cy),
+        to: point(x, y),
+    };
+    Contour {
+        start: point(x0 + r, y0),
+        edges: vec![
+            Edge::Line(point(x1 - r, y0)),
+            corner(x1, y0, x1, y0 + r),
+            Edge::Line(point(x1, y1 - r)),
+            corner(x1, y1, x1 - r, y1),
+            Edge::Line(point(x0 + r, y1)),
+            corner(x0, y1, x0, y1 - r),
+            Edge::Line(point(x0, y0 + r)),
+            corner(x0, y0, x0 + r, y0),
+        ],
+    }
+}
+
+/// A triangle, clockwise on screen.
+fn triangle(a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> Contour {
+    let point = |(x, y): (i32, i32)| Point { x, y };
+    Contour {
+        start: point(a),
+        edges: vec![Edge::Line(point(b)), Edge::Line(point(c)), Edge::Line(point(a))],
+    }
+}
+
+/// Whether `controls` are right-stick directions only: with mouse and keyboard the mouse
+/// moves the right stick, so these prompts show the mouse with the arrows asked for.
+fn right_stick_directions(controls: &[PadControl]) -> bool {
+    !controls.is_empty()
+        && controls.iter().all(|c| {
+            matches!(
+                c,
+                PadControl::RightStickUp
+                    | PadControl::RightStickDown
+                    | PadControl::RightStickLeft
+                    | PadControl::RightStickRight
+            )
+        })
+}
+
+/// The mouse icon for right-stick directions (the operator's four-way mouse design):
+/// `(white parts, black details)` in the cell, with an arrow for each direction asked.
+fn mouse_icon(controls: &[PadControl]) -> (Vec<Contour>, Vec<Contour>) {
+    let mut white = vec![rounded(400, 330, 880, 950, 230)];
+    for c in controls {
+        white.push(match c {
+            PadControl::RightStickUp => triangle((640, 100), (730, 260), (550, 260)),
+            PadControl::RightStickDown => triangle((640, 1180), (550, 1020), (730, 1020)),
+            PadControl::RightStickLeft => triangle((100, 640), (260, 550), (260, 730)),
+            _ => triangle((1180, 640), (1020, 730), (1020, 550)),
+        });
+    }
+    let black = vec![
+        // The wheel, the line from the body's top to it, and the buttons' split.
+        rounded(605, 400, 675, 540, 35),
+        rounded(630, 330, 650, 400, 0),
+        rounded(630, 540, 650, 600, 0),
+        rounded(400, 595, 880, 615, 0),
+    ];
+    (white, black)
+}
+
 /// The key cap: a rounded square, clockwise.
 fn cap() -> Contour {
     let (low, high) = (CAP_MARGIN_TWIPS, CELL_TWIPS - CAP_MARGIN_TWIPS);
@@ -539,6 +608,17 @@ pub(crate) fn key_caps(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
+        if BOUND_KEYS.get().is_some()
+            && let Some(asked) = controls(*number).filter(|c| right_stick_directions(c))
+        {
+            let (white, black) = mouse_icon(asked);
+            bodies.push(gfx::shape(*back, WHITE, &white).ok_or(Refusal::Unreadable)?);
+            bodies.push(gfx::shape(*front, BLACK, &black).ok_or(Refusal::Unreadable)?);
+            for &shape in rest {
+                bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
+            }
+            continue;
+        }
         let Some(keys) = controls(*number).and_then(input_labels) else {
             continue;
         };
@@ -708,6 +788,28 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    #[test]
+    fn the_mouse_icon_is_closed_inside_the_cell_and_has_an_arrow_per_direction() {
+        use super::{CELL_TWIPS, mouse_icon, right_stick_directions};
+        use PadControl as C;
+        for asked in [
+            vec![C::RightStickUp],
+            vec![C::RightStickLeft, C::RightStickRight],
+            vec![C::RightStickUp, C::RightStickLeft, C::RightStickDown, C::RightStickRight],
+        ] {
+            assert!(right_stick_directions(&asked));
+            let (white, black) = mouse_icon(&asked);
+            assert_eq!(white.len(), 1 + asked.len());
+            for contour in white.iter().chain(&black) {
+                assert!(contour.points().all(|p| (0..=CELL_TWIPS).contains(&p.x) && (0..=CELL_TWIPS).contains(&p.y)));
+            }
+            assert!(super::gfx::shape(1, super::WHITE, &white).is_some());
+            assert!(super::gfx::shape(2, super::BLACK, &black).is_some());
+        }
+        assert!(!right_stick_directions(&[C::RightStick]));
+        assert!(!right_stick_directions(&[C::LeftStickUp]));
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
