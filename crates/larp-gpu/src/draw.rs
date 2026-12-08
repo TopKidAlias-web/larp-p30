@@ -6402,18 +6402,19 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             let hud = self.hud_viewport();
-            let frontend = hud
-                .or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None })
-                .or_else(|| self.loading_art_viewport());
+            let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
+            let art = if hud.is_none() && frontend.is_none() { self.replace_loading_art(list) } else { false };
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            if !art {
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -6523,15 +6524,37 @@ impl State {
     /// middle. Its sides are filled when the planes are composed
     /// (`planes::record`). Other draws of the loading screen (spinner,
     /// text) are as the title placed them.
-    fn loading_art_viewport(&self) -> Option<D3D12_VIEWPORT> {
+    /// Draws the loading screen's art fitted (`planes::record_art`) in place
+    /// of the title's draw of it, and sets the title's state on the list
+    /// again: whether it did (the title's draw is then not made).
+    fn replace_loading_art(&mut self, list: &HostList) -> bool {
+        let Some((target, picture)) = self.loading_art() else { return false };
+        let Some(host) = crate::host::host() else { return false };
+        if !crate::planes::record_art(host, &list.list, &target, &picture) {
+            return false;
+        }
+        crate::hud_layout::art_drawn();
+        self.set_again(list);
+        true
+    }
+
+    fn loading_art(&self) -> Option<(ID3D12Resource, ID3D12Resource)> {
         if !crate::hud_layout::virtual_hud() || !crate::hud_layout::loading_screen() {
             return None;
         }
         self.log_loading_draw();
+        // The title's picture draw (its shaders, seen drawing the loading
+        // screen's video, decoded to 3840x2160, over the 7680x2160 target).
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        if !pipeline.stages.iter().any(|s| s.shader.hash == "80cb958cde505e15")
+            || !pipeline.stages.iter().any(|s| s.shader.hash == "f9bf13c6c099ccec")
+        {
+            return None;
+        }
         let &[target] = self.targets.as_slice() else { return None };
-        let resource = crate::resource::host_copy_made(target as This)?;
+        let target_copy = crate::resource::host_copy_made(target as This)?;
         // SAFETY: the shared host copy remains live for this query.
-        let desc = unsafe { resource.texture.GetDesc() };
+        let desc = unsafe { target_copy.texture.GetDesc() };
         let (width, height) = (desc.Width as f32, desc.Height as f32);
         if height < 1.0 || width * 9.0 <= height * 16.0 + 1.0 || crate::hud_layout::active_virtual_size() != Some((desc.Width as u32, desc.Height)) {
             return None;
@@ -6551,9 +6574,10 @@ impl State {
                 (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
                     && d.Width >= 1280
                     && (d.Width * 9).abs_diff(u64::from(d.Height) * 16) <= 16)
-                    .then_some((d.Width, d.Height, d.Format.0))
+                    .then(|| ((d.Width, d.Height, d.Format.0), source.texture.clone()))
             })
         })?;
+        let (picture, picture_texture) = picture;
         static SEEN: std::sync::Mutex<Vec<(u64, u32, i32)>> = std::sync::Mutex::new(Vec::new());
         {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -6565,15 +6589,7 @@ impl State {
                 tracing::info!(width = picture.0, height = picture.1, format = picture.2, shaders, "LARP_LOADING_16_9: loading screen art fitted to the height");
             }
         }
-        crate::hud_layout::art_drawn();
-        let scale = height * 16.0 / 9.0 / width;
-        Some(D3D12_VIEWPORT {
-            TopLeftX: width * (1.0 - scale) * 0.5,
-            TopLeftY: height * (1.0 - scale) * 0.5,
-            Width: width * scale,
-            Height: height * scale,
-            ..*viewport
-        })
+        Some((target_copy.texture.clone(), picture_texture))
     }
 
     /// Every distinct draw while a loading screen shows (its targets,
@@ -6810,18 +6826,19 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
-            let art = if hud.is_none() { self.loading_art_viewport() } else { None };
-            if let Some(viewport) = art { viewports(list, &[viewport]); }
+            let art = hud.is_none() && self.replace_loading_art(list);
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            if !art {
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
             }
-            if art.is_some() { viewports(list, &self.viewports); }
+
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

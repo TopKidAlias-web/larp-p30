@@ -71,7 +71,8 @@ float4 texel(Corner c) : SV_Target {
         [unroll] for (int y = -3; y <= 3; y++) {
             [unroll] for (int x = -3; x <= 3; x++) {
                 float w = exp(-0.18 * float(x * x + y * y));
-                float2 at = 0.5 + (c.uv + float2(x, y) * float2(0.006, 0.0107) - 0.5) * centre;
+                float2 scale = (flags & 8u) != 0u ? float2(1.0, centre) : float2(centre, centre);
+                float2 at = 0.5 + (c.uv + float2(x, y) * float2(0.006, 0.0107) - 0.5) * scale;
                 sum += plane.SampleLevel(stretch, at, 0).rgb * w;
                 weight += w;
             }
@@ -360,6 +361,75 @@ fn backdrop_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_LOADING_16_9").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")))
 }
 
+/// `LARP_LOADING_16_9`: in place of the title's draw of a loading screen's
+/// 16:9 picture over its whole wide interface target (stretched until it
+/// covers it, cropped top and bottom), on the same list at the same point
+/// (the target is being drawn into, the picture readable): the picture's
+/// middle band blurred and darkened across the target, then the picture
+/// whole, fitted to the height in the middle. The caller sets the title's
+/// state again after.
+pub(crate) fn record_art(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: &ID3D12Resource,
+    picture: &ID3D12Resource,
+) -> bool {
+    // SAFETY: live resources.
+    let (t, p) = unsafe { (target.GetDesc(), picture.GetDesc()) };
+    let (w, h) = (t.Width as f32, t.Height as f32);
+    if h < 1.0 || p.Height == 0 || w * 9.0 <= h * 16.0 + 1.0 {
+        return false;
+    }
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.pipeline(&host.device, t.Format, false) else { return false };
+    // The picture's bytes as they are (an sRGB picture read without decoding
+    // it, into a target of plain 8-bit colour, as the title's interface is).
+    let viewed = match p.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => DXGI_FORMAT_B8G8R8A8_UNORM,
+        other => other,
+    };
+    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: viewed,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let rtv = host.rtv(0, Some(target), None);
+    let whole = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w, Height: h, MinDepth: 0.0, MaxDepth: 1.0 };
+    let fitted_width = h * p.Width as f32 / p.Height as f32;
+    let fitted = D3D12_VIEWPORT { TopLeftX: (w - fitted_width) * 0.5, Width: fitted_width, ..whole };
+    // The band of the picture with the target's shape: its height times
+    // the picture's shape over the target's.
+    let band = (p.Width as f32 / p.Height as f32) / (w / h);
+    // SAFETY: an open list; a slot of our heap; live resources.
+    unsafe {
+        host.device.CreateShaderResourceView(picture, Some(&view), cpu);
+        crate::shows::wrote(cpu, Some(picture), "as the loading screen's picture");
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&pass.root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu);
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        let backdrop = [1.0f32.to_bits(), 0, 4 | 8, band.to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, backdrop.len() as u32, backdrop.as_ptr().cast(), 0);
+        list.RSSetViewports(&[whole]);
+        list.DrawInstanced(3, 1, 0, 0);
+        let plain = [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, plain.len() as u32, plain.as_ptr().cast(), 0);
+        list.RSSetViewports(&[fitted]);
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+    true
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -442,25 +512,6 @@ pub(crate) fn record(
                 }
                 vp.TopLeftX += (vp.Width - width) * 0.5;
                 vp.Width = width;
-            }
-        }
-        // `LARP_LOADING_16_9`: the loading screen's art drawn fitted to the
-        // height in the middle of the wide interface (`draw.rs`): under it,
-        // across the screen, the art's middle band (what the title showed,
-        // stretched to cover) blurred and darkened.
-        if blend && !hdr && backdrop_on() && crate::hud_layout::virtual_hud() && crate::hud_layout::art_shown() {
-            let source = plane.GetDesc();
-            let (w, h) = (source.Width as f32, source.Height as f32);
-            if h > 0.0 && w * 9.0 > h * 16.0 + 1.0 {
-                let centre = h * 16.0 / 9.0 / w;
-                let backdrop = [exposure_mul.to_bits(), paper_white.to_bits(), flags | 4, centre.to_bits()];
-                list.SetGraphicsRoot32BitConstants(1, backdrop.len() as u32, backdrop.as_ptr().cast(), 0);
-                list.OMSetRenderTargets(1, Some(&target), false, None);
-                list.RSSetViewports(&[vp]);
-                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-                list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-                list.DrawInstanced(3, 1, 0, 0);
-                list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
             }
         }
         if !blend && window_viewport.is_some() {
