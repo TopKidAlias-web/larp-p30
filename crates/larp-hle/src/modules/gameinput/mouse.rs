@@ -571,6 +571,9 @@ struct Bindings {
     /// The sprint keys (Xbox A on foot); `sprint_auto_tap = 1` taps A while one is held.
     sprint_vks: Vec<u8>,
     sprint_auto_tap: bool,
+    /// Toggles force on-foot mode (keyboard driving off). Was F5, which Kerosene's menu
+    /// also uses; unbound unless `force_on_foot` names a key.
+    force_on_foot_vk: u8,
     /// In a quick-time event (`LARP_QTE_HUD`): these keys press `qte_click_bits` (default
     /// Space -> right stick click), while the mouse drives the right stick.
     qte_click_vks: Vec<u8>,
@@ -1024,6 +1027,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         rs_left: key_list(custom, &["right_stick_left"], b'J'),
         rs_right: key_list(custom, &["right_stick_right"], b'L'),
         sprint_vks: key_for(&["a", "sprint"], 0x10),
+        force_on_foot_vk: optional_keys(&["force_on_foot"]).first().copied().unwrap_or(0),
         sprint_auto_tap: custom
             .get("sprint_auto_tap")
             .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
@@ -2456,7 +2460,8 @@ pub fn handle_window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                let force_key = load_config().force_on_foot_vk;
+                if force_key != 0 && wparam == usize::from(force_key) {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
@@ -3524,6 +3529,7 @@ mod tests {
             rs_right: vec![b'L'],
             sprint_vks: vec![0x10],
             sprint_auto_tap: false,
+            force_on_foot_vk: 0,
             qte_click_vks: vec![0x20],
             qte_click_bits: RIGHT_STICK,
             handbrake_vk: 0x20,
