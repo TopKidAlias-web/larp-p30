@@ -6528,9 +6528,6 @@ impl State {
             return None;
         }
         self.log_loading_draw();
-        if self.depth != 0 {
-            return None;
-        }
         let &[target] = self.targets.as_slice() else { return None };
         let resource = crate::resource::host_copy_made(target as This)?;
         // SAFETY: the shared host copy remains live for this query.
