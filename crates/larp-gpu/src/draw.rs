@@ -6524,7 +6524,11 @@ impl State {
     /// (`planes::record`). Other draws of the loading screen (spinner,
     /// text) are as the title placed them.
     fn loading_art_viewport(&self) -> Option<D3D12_VIEWPORT> {
-        if !crate::hud_layout::virtual_hud() || !crate::hud_layout::loading_screen() || self.depth != 0 {
+        if !crate::hud_layout::virtual_hud() || !crate::hud_layout::loading_screen() {
+            return None;
+        }
+        self.log_loading_draw();
+        if self.depth != 0 {
             return None;
         }
         let &[target] = self.targets.as_slice() else { return None };
@@ -6573,6 +6577,64 @@ impl State {
             Height: height * scale,
             ..*viewport
         })
+    }
+
+    /// Every distinct draw while a loading screen shows (its targets,
+    /// viewport, shaders, the textures and the first words of the constants
+    /// it reads), to see how the title draws the loading screen.
+    fn log_loading_draw(&self) {
+        static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let targets: Vec<String> = self.targets.iter().map(|&t| {
+            crate::resource::host_copy_made(t as This).map_or_else(|| "?".to_owned(), |r| {
+                // SAFETY: the shared host copy remains live for this query.
+                let d = unsafe { r.texture.GetDesc() };
+                format!("{}x{}f{}", d.Width, d.Height, d.Format.0)
+            })
+        }).collect();
+        let shaders = crate::pipeline::host_pipeline(self.pipeline as This)
+            .map(|p| p.stages.iter().map(|s| s.shader.hash.to_string()).collect::<Vec<_>>().join(","))
+            .unwrap_or_default();
+        let mut textures = Vec::new();
+        let mut constants = Vec::new();
+        for (r, root) in self.roots_ref(false).iter().enumerate() {
+            match root {
+                Root::Table(table) => {
+                    for slot in 0..8u64 {
+                        let Some(handle) = table.checked_add(slot * 32) else { break };
+                        match crate::descriptor::view(handle) {
+                            Some(View::Shader(source, _)) => {
+                                if let Some(src) = crate::resource::host_copy_made(source as This) {
+                                    // SAFETY: the shared host copy remains live for this query.
+                                    let d = unsafe { src.texture.GetDesc() };
+                                    textures.push(format!("r{r}s{slot}:{}x{}f{}", d.Width, d.Height, d.Format.0));
+                                }
+                            }
+                            Some(View::Constant(address, size)) if constants.len() < 3 => {
+                                let mut bytes = [0u8; 96];
+                                if crate::host::read_into(address as *const u8, &mut bytes) {
+                                    let words: Vec<String> = bytes.as_chunks::<4>().0.iter().map(|w| format!("{:.4}", f32::from_le_bytes(*w))).collect();
+                                    constants.push(format!("r{r}s{slot}({size}):[{}]", words.join(" ")));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Root::Constants(words) if constants.len() < 3 => {
+                    let words: Vec<String> = words.iter().take(24).map(|w| format!("{:.4}", f32::from_bits(*w))).collect();
+                    constants.push(format!("r{r}c:[{}]", words.join(" ")));
+                }
+                _ => {}
+            }
+        }
+        let viewports: Vec<String> = self.viewports.iter().map(|v| format!("{},{} {}x{}", v.TopLeftX, v.TopLeftY, v.Width, v.Height)).collect();
+        let key = format!("{targets:?} {shaders} {textures:?}");
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() >= 300 || seen.contains(&key) { return; }
+            seen.push(key);
+        }
+        tracing::info!(targets = ?targets, depth = self.depth != 0, viewports = ?viewports, shaders, textures = ?textures, constants = ?constants, "loading screen draw");
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {

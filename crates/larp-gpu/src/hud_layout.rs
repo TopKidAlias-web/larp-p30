@@ -30,7 +30,9 @@ fn now_us() -> u64 {
 /// `LARP_LOADING_16_9`: whether a loading screen shows (the title's player
 /// is not there), set each frame.
 pub fn set_loading_screen(on: bool) {
-    LOADING_SCREEN.store(on, Ordering::Release);
+    if LOADING_SCREEN.swap(on, Ordering::AcqRel) != on {
+        tracing::info!(on, "loading screen");
+    }
 }
 
 pub(crate) fn loading_screen() -> bool {
