@@ -212,8 +212,11 @@ unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
     // stored coordinates and its drawing unchanged.
     let at = unsafe { (*regs).r8 };
     let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
-    let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
-        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
+    // Only a virtual stage the title really lays out on: without one (this
+    // build never activates it) the title's own wide layout already gives
+    // output coordinates, and converting them moved the map cursor away
+    // from the mouse.
+    let Some(stage) = larp_gpu::hud_layout::active_virtual_size() else { return };
     if !ptr_ok(at) { return; }
     let point = at as *mut f32;
     let converted = map_stage_to_output(unsafe { [point.read(), point.add(1).read()] }, stage, output);
@@ -807,21 +810,9 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    (w > 0 && h > 0).then(|| stage_norm(x, y, w, h))
+    (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
 }
 
-/// On a window wider than 16:9 the title draws its map cursor at
-/// `left + n * width`: its 0 is the left side of a centered 16:9 box, and
-/// one unit is the whole window's width (measured at 5120x1440: mouse
-/// x 1950 put at n 0.2617 drew the cursor at x 2620). A window position is
-/// inverted through that, so the cursor sits under the mouse; left of the
-/// box the position runs below 0.
-fn stage_norm(x: i32, y: i32, w: i32, h: i32) -> [f32; 2] {
-    let (w, h) = (w as f32, h as f32);
-    let left = (w - (h * 16.0 / 9.0).min(w)) * 0.5;
-    let x = x as f32;
-    [((x - left) / w).clamp(-left / w, 1.0 - left / w), (y as f32 / h).clamp(0.0, 1.0)]
-}
 
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
     let mut step = lock(&DRAG_STEP);
@@ -915,6 +906,15 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
             CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            {
+                // Once a second while the map is open: where the mouse is,
+                // to line the drawn cursor up with it on a wide window.
+                static LAST_US: AtomicU64 = AtomicU64::new(0);
+                if now.saturating_sub(LAST_US.load(Ordering::Relaxed)) >= 1_000_000 {
+                    LAST_US.store(now, Ordering::Relaxed);
+                    tracing::info!(x, y, nx = norm[0], ny = norm[1], "map mouse position");
+                }
+            }
             if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
                 && (dx != 0 || dy != 0)
             {
@@ -1184,16 +1184,6 @@ mod tests {
         ui.push(Press::RightTrigger, 10);
         assert_eq!(ui.pulses.len(), 1);
         assert_eq!(ui.pulses[0].start_us, 10);
-    }
-
-    #[test]
-    fn a_wide_window_maps_the_mouse_onto_the_centered_stage() {
-        assert_eq!(stage_norm(2560, 720, 5120, 1440), [0.25, 0.5]);
-        assert_eq!(stage_norm(1280, 0, 5120, 1440), [0.0, 0.0]);
-        assert_eq!(stage_norm(3840, 1440, 5120, 1440), [0.5, 1.0]);
-        assert_eq!(stage_norm(0, 0, 5120, 1440), [-0.25, 0.0]);
-        assert_eq!(stage_norm(5120, 0, 5120, 1440), [0.75, 0.0]);
-        assert_eq!(stage_norm(1280, 720, 2560, 1440), [0.5, 0.5]);
     }
 
     #[test]
