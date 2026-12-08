@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use iced_x86::{Decoder, DecoderOptions};
 use larp_pe::ImageInfo;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Shared pair read by the title's UI references and its settings copy.
 /// It is published only after the title's references have been patched.
@@ -13,41 +13,9 @@ static RECREATE_UI: AtomicU8 = AtomicU8::new(0);
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
-/// `LARP_LOADING_16_9`: while a loading screen shows, the title's layout
-/// reads the 16:9 size while its surfaces stay those built for the wide
-/// stage: no reset (every reset of the stage crashed the title or left the
-/// screen black). Only once the title has run [`LAYOUT_AFTER_FRAMES`] (its
-/// surfaces built), and given back before any reset rebuilds them.
-static LAYOUT_16_9: AtomicBool = AtomicBool::new(false);
-static FRAMES: AtomicU64 = AtomicU64::new(0);
-static LAYOUT_NOT_BEFORE: AtomicU64 = AtomicU64::new(LAYOUT_AFTER_FRAMES);
-const LAYOUT_AFTER_FRAMES: u64 = 300;
-
-/// The 16:9 stage of the wide one's height.
-fn centered(stage: (u32, u32)) -> (u32, u32) {
-    ((f64::from(stage.1) * 16.0 / 9.0).round() as u32, stage.1)
-}
-
 /// The stage the title starts on.
 fn boot_stage(selected: (u32, u32)) -> (u32, u32) {
     selected
-}
-
-fn write_stage(address: usize, stage: (u32, u32)) {
-    let value = u64::from(stage.0) | u64::from(stage.1) << 32;
-    // SAFETY: the aligned atomic storage lives for the process.
-    unsafe { (*(address as *const AtomicU64)).store(value, Ordering::Release) };
-}
-
-/// Lay the interface out at 16:9 while a loading screen shows (no reset).
-fn loading_layout(address: usize, stage: (u32, u32)) {
-    let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
-    let want = frame >= LAYOUT_NOT_BEFORE.load(Ordering::Relaxed) && larp_hle::mousehook::loading_screen();
-    if want == LAYOUT_16_9.load(Ordering::Relaxed) { return; }
-    write_stage(address, if want { centered(stage) } else { stage });
-    LAYOUT_16_9.store(want, Ordering::Release);
-    larp_hle::modules::d3d12x::set_loading_layout(want);
-    tracing::info!(on = want, frame, "LARP_LOADING_16_9: loading screen layout at 16:9");
 }
 
 pub fn stage_address() -> Option<usize> {
@@ -85,7 +53,7 @@ fn loading_16_9() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var("LARP_LOADING_16_9").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
         if on {
-            tracing::info!("LARP_LOADING_16_9: loading screens laid out at 16:9 on the wide surfaces");
+            tracing::info!("LARP_LOADING_16_9: loading screen art fitted to the height, its sides filled");
         }
         on
     })
@@ -98,8 +66,7 @@ pub fn frame_begins() {
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
     if loading_16_9() {
-        loading_layout(address, stage);
-        if LAYOUT_16_9.load(Ordering::Acquire) { return; }
+        larp_hle::modules::d3d12x::set_loading_screen(larp_hle::mousehook::loading_screen());
     }
     if request == 0 { return; }
     let desired = u64::from(stage.0) | u64::from(stage.1) << 32;
@@ -119,14 +86,6 @@ pub fn resetting() {
     let Some(address) = stage_address() else { return };
     let Some((stage, output)) = requested_stage() else { return };
     if base == 0 { return; }
-    // A reset rebuilds the surfaces from the size: give the wide one back
-    // first, and lay out at 16:9 again only some frames later.
-    if LAYOUT_16_9.swap(false, Ordering::AcqRel) {
-        write_stage(address, stage);
-        larp_hle::modules::d3d12x::set_loading_layout(false);
-        LAYOUT_NOT_BEFORE.store(FRAMES.load(Ordering::Relaxed) + 120, Ordering::Relaxed);
-        tracing::info!("LARP_LOADING_16_9: a reset: the wide layout given back first");
-    }
     let desired = u64::from(stage.0) | u64::from(stage.1) << 32;
     // SAFETY: this callback runs with the title's update thread stopped at
     // its frame boundary. The getter is from the hash-verified title.

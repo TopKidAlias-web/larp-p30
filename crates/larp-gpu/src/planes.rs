@@ -39,6 +39,7 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float centre;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -70,7 +71,8 @@ float4 texel(Corner c) : SV_Target {
         [unroll] for (int y = -3; y <= 3; y++) {
             [unroll] for (int x = -3; x <= 3; x++) {
                 float w = exp(-0.18 * float(x * x + y * y));
-                sum += plane.SampleLevel(stretch, c.uv + float2(x, y) * float2(0.006, 0.0107), 0).rgb * w;
+                float2 at = 0.5 + (c.uv + float2(x, y) * float2(0.006, 0.0107) - 0.5) * centre;
+                sum += plane.SampleLevel(stretch, at, 0).rgb * w;
                 weight += w;
             }
         }
@@ -189,7 +191,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -401,7 +403,7 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, 1.0f32.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -421,7 +423,7 @@ pub(crate) fn record(
                 // (the loading screens' stage): the plane blurred and darkened,
                 // widened to fill the screen, drawn under it first.
                 if backdrop_on() && !hdr && width < vp.Width - 1.0 {
-                    let backdrop = [exposure_mul.to_bits(), paper_white.to_bits(), flags | 4];
+                    let backdrop = [exposure_mul.to_bits(), paper_white.to_bits(), flags | 4, 1.0f32.to_bits()];
                     list.SetGraphicsRoot32BitConstants(1, backdrop.len() as u32, backdrop.as_ptr().cast(), 0);
                     let height = vp.Width * 9.0 / 16.0;
                     let cover = D3D12_VIEWPORT {
@@ -440,6 +442,25 @@ pub(crate) fn record(
                 }
                 vp.TopLeftX += (vp.Width - width) * 0.5;
                 vp.Width = width;
+            }
+        }
+        // `LARP_LOADING_16_9`: the loading screen's art drawn fitted to the
+        // height in the middle of the wide interface (`draw.rs`): under it,
+        // across the screen, the art's middle band (what the title showed,
+        // stretched to cover) blurred and darkened.
+        if blend && !hdr && backdrop_on() && crate::hud_layout::virtual_hud() && crate::hud_layout::art_shown() {
+            let source = plane.GetDesc();
+            let (w, h) = (source.Width as f32, source.Height as f32);
+            if h > 0.0 && w * 9.0 > h * 16.0 + 1.0 {
+                let centre = h * 16.0 / 9.0 / w;
+                let backdrop = [exposure_mul.to_bits(), paper_white.to_bits(), flags | 4, centre.to_bits()];
+                list.SetGraphicsRoot32BitConstants(1, backdrop.len() as u32, backdrop.as_ptr().cast(), 0);
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+                list.RSSetViewports(&[vp]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+                list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+                list.DrawInstanced(3, 1, 0, 0);
+                list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
             }
         }
         if !blend && window_viewport.is_some() {

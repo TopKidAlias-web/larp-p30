@@ -19,15 +19,33 @@ pub fn set_active_virtual_size(stage: (u32, u32)) {
     ACTIVE_STAGE.store(u64::from(stage.0) | u64::from(stage.1) << 32, Ordering::Release);
 }
 
-static LOADING_LAYOUT: AtomicBool = AtomicBool::new(false);
+static LOADING_SCREEN: AtomicBool = AtomicBool::new(false);
+static ART_DRAWN_US: AtomicU64 = AtomicU64::new(0);
 
-/// The interface is laid out at 16:9 on its wide surfaces (a loading screen).
-pub fn set_loading_layout(on: bool) {
-    LOADING_LAYOUT.store(on, Ordering::Release);
+fn now_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
 }
 
-pub fn loading_layout() -> bool {
-    LOADING_LAYOUT.load(Ordering::Acquire)
+/// `LARP_LOADING_16_9`: whether a loading screen shows (the title's player
+/// is not there), set each frame.
+pub fn set_loading_screen(on: bool) {
+    LOADING_SCREEN.store(on, Ordering::Release);
+}
+
+pub(crate) fn loading_screen() -> bool {
+    LOADING_SCREEN.load(Ordering::Acquire)
+}
+
+/// The loading screen's art was drawn fitted to the height (`draw.rs`).
+pub(crate) fn art_drawn() {
+    ART_DRAWN_US.store(now_us(), Ordering::Release);
+}
+
+/// The art was drawn fitted lately: its sides are to be filled.
+pub(crate) fn art_shown() -> bool {
+    let at = ART_DRAWN_US.load(Ordering::Acquire);
+    at != 0 && now_us().saturating_sub(at) < 300_000
 }
 
 pub fn active_virtual_size() -> Option<(u32, u32)> {

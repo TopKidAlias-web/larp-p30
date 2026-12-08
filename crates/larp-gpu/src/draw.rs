@@ -6402,7 +6402,9 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             let hud = self.hud_viewport();
-            let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
+            let frontend = hud
+                .or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None })
+                .or_else(|| self.loading_art_viewport());
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
@@ -6512,6 +6514,65 @@ impl State {
             self.hud_radar_group = 2;
         }
         crate::hud_layout::viewport(*viewport, minimap || radar_group)
+    }
+
+    /// `LARP_LOADING_16_9`: a loading screen's art, a 16:9 picture the
+    /// title stretches over the whole wide interface target until it covers
+    /// it (cropping it top and bottom), drawn instead scaled about the
+    /// target's centre by `16/9 height / width`: whole, at 16:9, in the
+    /// middle. Its sides are filled when the planes are composed
+    /// (`planes::record`). Other draws of the loading screen (spinner,
+    /// text) are as the title placed them.
+    fn loading_art_viewport(&self) -> Option<D3D12_VIEWPORT> {
+        if !crate::hud_layout::virtual_hud() || !crate::hud_layout::loading_screen() || self.depth != 0 {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else { return None };
+        let resource = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        let (width, height) = (desc.Width as f32, desc.Height as f32);
+        if height < 1.0 || width * 9.0 <= height * 16.0 + 1.0 || crate::hud_layout::active_virtual_size() != Some((desc.Width as u32, desc.Height)) {
+            return None;
+        }
+        let [viewport] = self.viewports.as_slice() else { return None };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, width, height) {
+            return None;
+        }
+        // A large 16:9 picture among the textures the draw reads.
+        let picture = self.roots_ref(false).iter().find_map(|root| {
+            let Root::Table(table) = root else { return None };
+            (0..8u64).find_map(|slot| {
+                let View::Shader(source, _) = crate::descriptor::view(table.checked_add(slot * 32)?)? else { return None };
+                let source = crate::resource::host_copy_made(source as This)?;
+                // SAFETY: the shared host copy remains live for this query.
+                let d = unsafe { source.texture.GetDesc() };
+                (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.Width >= 1280
+                    && (d.Width * 9).abs_diff(u64::from(d.Height) * 16) <= 16)
+                    .then_some((d.Width, d.Height, d.Format.0))
+            })
+        })?;
+        static SEEN: std::sync::Mutex<Vec<(u64, u32, i32)>> = std::sync::Mutex::new(Vec::new());
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if !seen.contains(&picture) && seen.len() < 64 {
+                seen.push(picture);
+                let shaders = crate::pipeline::host_pipeline(self.pipeline as This)
+                    .map(|p| p.stages.iter().map(|s| s.shader.hash.to_string()).collect::<Vec<_>>().join(","))
+                    .unwrap_or_default();
+                tracing::info!(width = picture.0, height = picture.1, format = picture.2, shaders, "LARP_LOADING_16_9: loading screen art fitted to the height");
+            }
+        }
+        crate::hud_layout::art_drawn();
+        let scale = height * 16.0 / 9.0 / width;
+        Some(D3D12_VIEWPORT {
+            TopLeftX: width * (1.0 - scale) * 0.5,
+            TopLeftY: height * (1.0 - scale) * 0.5,
+            Width: width * scale,
+            Height: height * scale,
+            ..*viewport
+        })
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
@@ -6690,6 +6751,8 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            let art = if hud.is_none() { self.loading_art_viewport() } else { None };
+            if let Some(viewport) = art { viewports(list, &[viewport]); }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6699,6 +6762,7 @@ impl State {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
             }
+            if art.is_some() { viewports(list, &self.viewports); }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
