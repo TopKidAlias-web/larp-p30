@@ -223,7 +223,7 @@ fn convert_map_point(at: u64, what: &'static str) {
     {
         static LAST_US: AtomicU64 = AtomicU64::new(0);
         let now = now_us();
-        if now.saturating_sub(LAST_US.load(Ordering::Relaxed)) >= 1_000_000 {
+        if what == "click pick" || now.saturating_sub(LAST_US.load(Ordering::Relaxed)) >= 1_000_000 {
             LAST_US.store(now, Ordering::Relaxed);
             tracing::info!(what, raw_x = raw[0], raw_y = raw[1], out_x = converted[0], out_y = converted[1], "map cursor point converted");
         }
@@ -242,6 +242,13 @@ unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
 /// rdx): where a waypoint goes.
 unsafe extern "C" fn map_world_point_coordinates(regs: *mut Regs) {
     convert_map_point(unsafe { (*regs).rdx }, "world point");
+}
+
+/// A click's pick under the cursor (`0x23241d0` → `0x2324400`, its copy in
+/// rdx): the same screen-to-world step the hover takes, for the press that
+/// sets a waypoint.
+unsafe extern "C" fn map_click_pick_coordinates(regs: *mut Regs) {
+    convert_map_point(unsafe { (*regs).rdx }, "click pick");
 }
 
 /// The blip under the cursor (`0x2324150` → `0x22da890`, its copy in rdx).
@@ -1109,6 +1116,7 @@ pub unsafe fn install(base: usize) {
         for (site, callee, hook, what) in [
             (0x0232_4f38, 0x02a7_eb60, map_world_point_coordinates as unsafe extern "C" fn(*mut Regs), "world point"),
             (0x0232_4198, 0x022d_a890, map_blip_pick_coordinates as unsafe extern "C" fn(*mut Regs), "blip pick"),
+            (0x0232_4241, 0x0232_4400, map_click_pick_coordinates as unsafe extern "C" fn(*mut Regs), "click pick"),
         ] {
             match unsafe { callhook::redirect_call(base + site, base + callee, hook) } {
                 Ok(()) => tracing::info!(what, "virtual HUD: map coordinate hook installed"),
