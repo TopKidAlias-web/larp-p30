@@ -2767,6 +2767,19 @@ struct DragSticks {
 
 static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
 
+/// The echoed right stick (`LARP_MOUSE_STICK_ECHO`): where the mouse left it. It stays
+/// put and never recenters on its own; only mouse motion moves it.
+static ECHO_STICK: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+fn echo_stick(dx: f32, dy: f32, invert_y: bool) -> (f32, f32) {
+    let mut e = ECHO_STICK.lock().unwrap_or_else(|e| e.into_inner());
+    if dx != 0.0 || dy != 0.0 {
+        *e = Some(drag_step(e.unwrap_or((0.0, 0.0)), dx, dy, drag_range(), invert_y));
+    }
+    e.map_or((0.0, 0.0), drag_output)
+}
+
+
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
 /// the unit circle, so circling the mouse turns the stick round its rim.
@@ -3064,7 +3077,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         if crate::mousehook::stick_echo() {
-            smooth_mouse_stick(dx, dy, sens, invert_y)
+            echo_stick(dx, dy, invert_y)
         } else {
             (0.0, 0.0)
         }
