@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn qte_hud_hashes_parse_with_or_without_0x() {
-        assert_eq!(parse_hash_list("0x2c790e9c, 1c46ad2;bad"), vec![0x2c79_0e9c, 0x01c4_6ad2]);
+        assert_eq!(parse_hash_list("0x2c790e9c, 1c46ad2;zzz"), vec![0x2c79_0e9c, 0x01c4_6ad2]);
         assert!(parse_hash_list("").is_empty());
     }
 
