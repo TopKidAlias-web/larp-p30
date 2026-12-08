@@ -6403,6 +6403,7 @@ impl State {
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             let hud = self.hud_viewport();
             let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
+            self.log_loading_detail(count, instances, false);
             let art = if hud.is_none() && frontend.is_none() { self.replace_loading_art(list) } else { false };
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
@@ -6593,6 +6594,63 @@ impl State {
             }
         }
         Some((target_copy.texture.clone(), picture_texture))
+    }
+
+    /// `LARP_LOADING_16_9`: 4 s into a loading screen, the next 160 draws
+    /// whole (no merging of like ones): counts, targets, viewport, shaders,
+    /// the first bytes of the vertex buffers and constants they read, to
+    /// find the draw of its picture and where it places it.
+    fn log_loading_detail(&self, count: u32, instances: u32, indexed: bool) {
+        static SINCE_US: AtomicU64 = AtomicU64::new(0);
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if !crate::hud_layout::loading_screen() {
+            SINCE_US.store(0, Ordering::Relaxed);
+            return;
+        }
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1;
+        let since = SINCE_US.load(Ordering::Relaxed);
+        if since == 0 { SINCE_US.store(now, Ordering::Relaxed); return; }
+        if now - since < 4_000_000 || LOGGED.fetch_add(1, Ordering::Relaxed) >= 160 { return; }
+        let hex = |address: u64, len: usize| -> String {
+            let mut bytes = vec![0u8; len];
+            if address == 0 || !crate::host::read_into(address as *const u8, &mut bytes) { return "?".to_owned(); }
+            bytes.as_chunks::<4>().0.iter().map(|w| { let f = f32::from_le_bytes(*w); if f.is_finite() && f.abs() < 1e6 { format!("{f:.3}") } else { format!("#{:08x}", u32::from_le_bytes(*w)) } }).collect::<Vec<_>>().join(" ")
+        };
+        let targets: Vec<String> = self.targets.iter().map(|&t| {
+            crate::resource::host_copy_made(t as This).map_or_else(|| "?".to_owned(), |r| {
+                // SAFETY: the shared host copy remains live for this query.
+                let d = unsafe { r.texture.GetDesc() };
+                format!("{}x{}f{}", d.Width, d.Height, d.Format.0)
+            })
+        }).collect();
+        let shaders = crate::pipeline::host_pipeline(self.pipeline as This)
+            .map(|p| p.stages.iter().map(|s| s.shader.hash.to_string()).collect::<Vec<_>>().join(","))
+            .unwrap_or_default();
+        let vertex: Vec<String> = self.vertex.iter().enumerate().filter(|(_, v)| v.address != 0).take(2)
+            .map(|(i, v)| format!("v{i}(stride {} size {}):[{}]", v.stride, v.size, hex(v.address, 96))).collect();
+        let mut views = Vec::new();
+        for (r, root) in self.roots_ref(false).iter().enumerate() {
+            match root {
+                Root::Table(table) => for slot in 0..8u64 {
+                    let Some(handle) = table.checked_add(slot * 32) else { break };
+                    match crate::descriptor::view(handle) {
+                        Some(View::Constant(address, size)) => views.push(format!("r{r}s{slot}c{size}:[{}]", hex(address, 192))),
+                        Some(View::Shader(source, _)) => if let Some(src) = crate::resource::host_copy_made(source as This) {
+                            // SAFETY: the shared host copy remains live for this query.
+                            let d = unsafe { src.texture.GetDesc() };
+                            views.push(format!("r{r}s{slot}t:{}x{}f{}", d.Width, d.Height, d.Format.0));
+                        },
+                        _ => {}
+                    }
+                },
+                Root::Constants(words) => views.push(format!("r{r}k:[{}]", words.iter().take(16).map(|w| format!("#{w:08x}")).collect::<Vec<_>>().join(" "))),
+                Root::View(address, size) => views.push(format!("r{r}v{size}:[{}]", hex(*address, 96))),
+                Root::None => {}
+            }
+        }
+        let viewports: Vec<String> = self.viewports.iter().map(|v| format!("{},{} {}x{}", v.TopLeftX, v.TopLeftY, v.Width, v.Height)).collect();
+        tracing::info!(n = LOGGED.load(Ordering::Relaxed), count, instances, indexed, topology = self.topology, targets = ?targets, depth = self.depth != 0, viewports = ?viewports, shaders, vertex = ?vertex, views = ?views, "loading screen draw in full");
     }
 
     /// Every distinct draw while a loading screen shows (its targets,
@@ -6829,6 +6887,7 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
+            self.log_loading_detail(indices, instances, true);
             let art = hud.is_none() && self.replace_loading_art(list);
             // SAFETY: an open list with everything set.
             if !art {
