@@ -6530,7 +6530,10 @@ impl State {
     fn replace_loading_art(&mut self, list: &HostList) -> bool {
         let Some((target, picture)) = self.loading_art() else { return false };
         let Some(host) = crate::host::host() else { return false };
-        if !crate::planes::record_art(host, &list.list, &target, &picture) {
+        let drawn = crate::planes::record_art(host, &list.list, &target, &picture);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(drawn, "LARP_LOADING_16_9: the title's picture draw replaced by ours"));
+        if !drawn {
             return false;
         }
         crate::hud_layout::art_drawn();

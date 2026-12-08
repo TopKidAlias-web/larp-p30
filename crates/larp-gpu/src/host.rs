@@ -15593,6 +15593,22 @@ impl Host {
         let whole = own == (width, height)
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport([width, height]).is_none();
+        if crate::hud_layout::loading_screen() {
+            // `LARP_LOADING_16_9`: what is presented while a loading screen shows.
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            // SAFETY: live resources.
+            let base = unsafe { shown.texture.GetDesc() };
+            let key = format!(
+                "first {}x{} f{} own {:?}; over {:?}",
+                base.Width, base.Height, base.Format.0, own,
+                over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>()
+            );
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 32 && !seen.contains(&key) {
+                tracing::info!(planes = %key, frame, "loading screen: presented");
+                seen.push(key);
+            }
+        }
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
