@@ -6403,18 +6403,23 @@ impl State {
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             let hud = self.hud_viewport();
             let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
-            self.log_loading_detail(count, instances, false);
-            let art = if hud.is_none() && frontend.is_none() { self.replace_loading_art(list) } else { false };
+            let placed = if hud.is_none() && frontend.is_none() { self.loading_layout_place() } else { None };
+            if let Some((viewport, rects)) = &placed {
+                viewports(list, &[*viewport]);
+                scissors(list, rects);
+            }
             if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            if !art {
-                unsafe {
-                    list.list
-                        .DrawInstanced(count, instances, from, first_instance)
-                };
+            unsafe {
+                list.list
+                    .DrawInstanced(count, instances, from, first_instance)
+            };
+            if placed.is_some() {
+                viewports(list, &self.viewports);
+                scissors(list, &self.scissors);
             }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
@@ -6525,6 +6530,38 @@ impl State {
     /// middle. Its sides are filled when the planes are composed
     /// (`planes::record`). Other draws of the loading screen (spinner,
     /// text) are as the title placed them.
+    /// `LARP_LOADING_16_9`: while the interface is laid out at 16:9 on its
+    /// wide target (`hud_layout::loading_layout`), a draw into that target is
+    /// placed in its middle: a viewport within the 16:9 width (the layout's
+    /// own) moved there, one over the whole target squeezed into it; the
+    /// scissor rectangles the same way.
+    fn loading_layout_place(&self) -> Option<(D3D12_VIEWPORT, Vec<RECT>)> {
+        let (layout_width, _) = crate::hud_layout::loading_layout()?;
+        let (stage_width, stage_height) = crate::hud_layout::active_virtual_size()?;
+        let &[target] = self.targets.as_slice() else { return None };
+        let copy = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { copy.texture.GetDesc() };
+        if (desc.Width as u32, desc.Height) != (stage_width, stage_height) || layout_width >= stage_width {
+            return None;
+        }
+        let [viewport] = self.viewports.as_slice() else { return None };
+        let (wide, narrow) = (stage_width as f32, layout_width as f32);
+        let left = (wide - narrow) * 0.5;
+        let shift = viewport.TopLeftX + viewport.Width <= narrow + 0.5;
+        let x = |v: f32| if shift { v + left } else { left + v * narrow / wide };
+        let w = |v: f32| if shift { v } else { v * narrow / wide };
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(shift, x = viewport.TopLeftX, width = viewport.Width, "LARP_LOADING_16_9: the 16:9 layout's draws placed in the middle"));
+        let placed = D3D12_VIEWPORT { TopLeftX: x(viewport.TopLeftX), Width: w(viewport.Width), ..*viewport };
+        let rects = self.scissors.iter().map(|r| RECT {
+            left: x(r.left as f32).round() as i32,
+            right: x(r.right as f32).round() as i32,
+            ..*r
+        }).collect();
+        Some((placed, rects))
+    }
+
     /// Draws the loading screen's art fitted (`planes::record_art`) in place
     /// of the title's draw of it, and sets the title's state on the list
     /// again: whether it did (the title's draw is then not made).
@@ -6887,14 +6924,19 @@ impl State {
                 self.set_hud_scissors(list, viewport);
                 viewports(list, &[viewport]);
             }
-            self.log_loading_detail(indices, instances, true);
-            let art = hud.is_none() && self.replace_loading_art(list);
+            let placed = if hud.is_none() { self.loading_layout_place() } else { None };
+            if let Some((viewport, rects)) = &placed {
+                viewports(list, &[*viewport]);
+                scissors(list, rects);
+            }
             // SAFETY: an open list with everything set.
-            if !art {
-                unsafe {
-                    list.list
-                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-                };
+            unsafe {
+                list.list
+                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+            };
+            if placed.is_some() {
+                viewports(list, &self.viewports);
+                scissors(list, &self.scissors);
             }
             if hud.is_some() {
                 scissors(list, &self.scissors);

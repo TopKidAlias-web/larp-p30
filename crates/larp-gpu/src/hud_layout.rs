@@ -39,6 +39,19 @@ pub(crate) fn loading_screen() -> bool {
     LOADING_SCREEN.load(Ordering::Acquire)
 }
 
+static LOADING_LAYOUT: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_LOADING_16_9`: the 16:9 size the interface is laid out at on its
+/// wide surfaces now (a loading screen), or none.
+pub fn set_loading_layout(layout: Option<(u32, u32)>) {
+    LOADING_LAYOUT.store(layout.map_or(0, |(w, h)| u64::from(w) | u64::from(h) << 32), Ordering::Release);
+}
+
+pub(crate) fn loading_layout() -> Option<(u32, u32)> {
+    let v = LOADING_LAYOUT.load(Ordering::Acquire);
+    (v != 0).then_some((v as u32, (v >> 32) as u32))
+}
+
 /// The loading screen's art was drawn fitted to the height (`draw.rs`).
 pub(crate) fn art_drawn() {
     ART_DRAWN_US.store(now_us(), Ordering::Release);

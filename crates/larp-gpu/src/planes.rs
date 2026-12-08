@@ -514,6 +514,23 @@ pub(crate) fn record(
                 vp.Width = width;
             }
         }
+        // `LARP_LOADING_16_9`: the interface laid out at 16:9 in the middle of
+        // its wide plane (a loading screen): under it, across the screen, the
+        // middle band of that 16:9 picture blurred and darkened.
+        if blend && !hdr && backdrop_on() && let Some((layout_width, _)) = crate::hud_layout::loading_layout() {
+            let source = plane.GetDesc();
+            if source.Width > u64::from(layout_width) {
+                let centre = layout_width as f32 / source.Width as f32;
+                let backdrop = [exposure_mul.to_bits(), paper_white.to_bits(), flags | 4, centre.to_bits()];
+                list.SetGraphicsRoot32BitConstants(1, backdrop.len() as u32, backdrop.as_ptr().cast(), 0);
+                list.OMSetRenderTargets(1, Some(&target), false, None);
+                list.RSSetViewports(&[vp]);
+                list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+                list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+                list.DrawInstanced(3, 1, 0, 0);
+                list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+            }
+        }
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
