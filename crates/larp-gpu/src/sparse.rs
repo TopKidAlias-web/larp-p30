@@ -558,6 +558,10 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
     ops.sort_by_key(key);
     for group in ops.chunk_by(|a, b| key(a) == key(b)) {
+        if coalesces() {
+            update_runs(queue, group);
+            continue;
+        }
         let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
             group.iter().map(|o| D3D12_TILED_RESOURCE_COORDINATE { X: o.tile, Y: 0, Z: 0, Subresource: 0 }).collect();
         let sizes: Vec<D3D12_TILE_REGION_SIZE> =
@@ -584,6 +588,153 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 Some(counts.as_ptr()),
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
+        }
+    }
+}
+
+/// `LARP_TILE_COALESCE` (a switch, off by default): each `UpdateTileMappings`
+/// of [`update`] passes adjacent chunks as one region ([`tile_runs`]): to
+/// NULL, any chunks that follow each other in the buffer; to a heap, those
+/// whose heap ranges follow each other too. The same tiles end mapped to the
+/// same heap tiles; the driver walks fewer regions.
+fn coalesces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_TILE_COALESCE");
+        if on {
+            tracing::info!("tiles: adjacent chunks are mapped as one region per UpdateTileMappings (LARP_TILE_COALESCE)");
+        }
+        on
+    })
+}
+
+/// A region of a reserved buffer's tiles: first tile, count, and the heap
+/// tile it maps to (None: to NULL).
+type Run = (u32, u32, Option<u32>);
+
+/// `ops` (one buffer, one heap or NULL) as the fewest regions that map the
+/// same tiles the same way: sorted by tile, each run joined to the one before
+/// where it starts at its end (and, to a heap, at its heap range's end).
+/// Regions that overlap are left as they come, in their order: there, the
+/// later one wins, which sorting could change.
+fn tile_runs(ops: &[Run]) -> Vec<Run> {
+    let mut sorted = ops.to_vec();
+    sorted.sort_by_key(|r| r.0);
+    if sorted.windows(2).any(|w| u64::from(w[0].0) + u64::from(w[0].1) > u64::from(w[1].0)) {
+        return ops.to_vec();
+    }
+    let mut out: Vec<Run> = Vec::with_capacity(sorted.len());
+    for r in sorted {
+        if let Some(last) = out.last_mut() {
+            let follows = u64::from(last.0) + u64::from(last.1) == u64::from(r.0);
+            let heap_follows = match (last.2, r.2) {
+                (None, None) => true,
+                (Some(a), Some(b)) => u64::from(a) + u64::from(last.1) == u64::from(b),
+                _ => false,
+            };
+            if follows && heap_follows && last.1.checked_add(r.1).is_some() {
+                last.1 += r.1;
+                continue;
+            }
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// One `UpdateTileMappings` for `group` (one buffer, one heap or NULL), as
+/// [`tile_runs`] joins it.
+fn update_runs(queue: &ID3D12CommandQueue, group: &[Op]) {
+    let Some(first) = group.first() else { return };
+    let runs = tile_runs(&group.iter().map(|o| (o.tile, o.tiles, o.heap.as_ref().map(|h| h.1))).collect::<Vec<_>>());
+    let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
+        runs.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.0, Y: 0, Z: 0, Subresource: 0 }).collect();
+    let sizes: Vec<D3D12_TILE_REGION_SIZE> =
+        runs.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.1, UseBox: false.into(), ..Default::default() }).collect();
+    let flags: Vec<D3D12_TILE_RANGE_FLAGS> =
+        runs.iter().map(|r| if r.2.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL }).collect();
+    let offsets: Vec<u32> = runs.iter().map(|r| r.2.unwrap_or(0)).collect();
+    let counts: Vec<u32> = runs.iter().map(|r| r.1).collect();
+    let n = runs.len() as u32;
+    // SAFETY: as in [`update`]: our queue, a live reserved buffer and heap; arrays of `n` each;
+    // the runs cover exactly the regions of `group`, which lie in the buffer, and heap ranges
+    // that follow each other in the heap.
+    unsafe {
+        queue.UpdateTileMappings(
+            &first.resource,
+            n,
+            Some(coords.as_ptr()),
+            Some(sizes.as_ptr()),
+            first.heap.as_ref().map(|h| &h.0),
+            n,
+            Some(flags.as_ptr()),
+            Some(offsets.as_ptr()),
+            Some(counts.as_ptr()),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tile_run_tests {
+    use super::{Run, tile_runs};
+
+    /// Each tile's heap tile (or NULL) after applying `runs` in order.
+    fn applied(runs: &[Run], width: u32) -> Vec<Option<Option<u32>>> {
+        let mut t = vec![None; width as usize];
+        for &(at, n, heap) in runs {
+            for i in 0..n {
+                t[(at + i) as usize] = Some(heap.map(|h| h + i));
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn unmaps_of_adjacent_chunks_join() {
+        let ops = [(8, 4, None), (0, 4, None), (4, 4, None), (16, 4, None)];
+        assert_eq!(tile_runs(&ops), vec![(0, 12, None), (16, 4, None)]);
+        assert_eq!(applied(&tile_runs(&ops), 32), applied(&ops, 32));
+    }
+
+    #[test]
+    fn maps_join_only_where_the_heap_follows_too() {
+        let ops = [(0, 4, Some(100)), (4, 4, Some(104)), (8, 4, Some(200)), (12, 4, Some(204))];
+        assert_eq!(tile_runs(&ops), vec![(0, 8, Some(100)), (8, 8, Some(200))]);
+        assert_eq!(applied(&tile_runs(&ops), 16), applied(&ops, 16));
+    }
+
+    #[test]
+    fn overlaps_are_left_in_order() {
+        let ops = [(4, 4, Some(0)), (0, 8, Some(50))];
+        assert_eq!(tile_runs(&ops), ops.to_vec());
+    }
+
+    #[test]
+    fn equivalent_on_many_shapes() {
+        // Deterministic pseudo-random groups of disjoint chunks.
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..500 {
+            let tiles = 1 + next() % 4;
+            let mut chunks: Vec<u32> = (0..16).filter(|_| next() % 2 == 0).collect();
+            // Shuffle.
+            for i in (1..chunks.len()).rev() {
+                chunks.swap(i, (next() as usize) % (i + 1));
+            }
+            let null = next() % 2 == 0;
+            let ops: Vec<Run> = chunks
+                .iter()
+                .map(|&c| (c * tiles, tiles, (!null).then(|| if next() % 3 == 0 { 1000 + c * 7 } else { c * tiles })))
+                .collect();
+            let runs = tile_runs(&ops);
+            assert!(runs.len() <= ops.len());
+            assert_eq!(applied(&runs, 64), applied(&ops, 64), "{ops:?}");
         }
     }
 }

@@ -33,9 +33,15 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    larp_gpu::framewaits::title_sleep(place, ms, || {
+        // A place that polls a fence (`LARP_FENCE_POLL_AT`, off by default)
+        // waits for the next fence set instead.
+        if ms <= 1 && larp_gpu::framewaits::fence_poll_place(place) {
+            larp_gpu::framewaits::wait_for_move(ms);
+        } else {
+            // SAFETY: plain wait.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(ms) }
+        }
     });
 }
 

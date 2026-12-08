@@ -561,6 +561,8 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    // Off the title's processors (`LARP_BACKGROUND_APART`; nothing otherwise).
+    super::placement::background_thread(true);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {

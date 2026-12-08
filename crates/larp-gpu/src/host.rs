@@ -1226,6 +1226,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
+                crate::host::background_thread(true);
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -1245,6 +1246,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    if buries_in_place() {
+        bury_in_place(finished);
+        return;
+    }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1296,6 +1301,120 @@ fn bury(finished: u64) {
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
     drop(release_done);
+}
+
+/// `LARP_BURY_IN_PLACE` (a switch, off by default): [`bury`] takes what is
+/// done out of the retired lists where they lie ([`take_done`]) instead of
+/// moving every entry, done or not, into two new lists each submission. The
+/// same entries are dropped, in the same order, at the same point; the ones
+/// kept stay in their order. `bury` runs on the submitting thread.
+fn buries_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_BURY_IN_PLACE");
+        if on {
+            tracing::info!("retired objects: finished ones are taken out in place, without rebuilding the lists (LARP_BURY_IN_PLACE)");
+        }
+        on
+    })
+}
+
+/// Moves the entries of `list` whose submission (`at`) is at most
+/// `finished` to the end of `out`, in their order; the others stay in
+/// `list`, in theirs. As `partition` would, without new lists.
+fn take_done<T>(list: &mut Vec<T>, finished: u64, at: impl Fn(&T) -> u64, out: &mut Vec<T>) {
+    if list.iter().all(|e| at(e) > finished) {
+        return;
+    }
+    out.extend(list.extract_if(.., |e| at(e) <= finished));
+}
+
+/// [`bury`] with `LARP_BURY_IN_PLACE`: the same drops, in the same order,
+/// with the same hand-off of the release-only ones to `larp-reaper`.
+fn bury_in_place(finished: u64) {
+    thread_local! {
+        /// The done entries of [`RETIRED`], kept between calls so that its
+        /// buffer is reused; emptied (dropped) before each return.
+        static DONE: std::cell::RefCell<Vec<(u64, Retired)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let reused = DONE.try_with(|done| {
+        let Ok(mut done) = done.try_borrow_mut() else { return false };
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            take_done(&mut retired, finished, |e| e.0, &mut done);
+        }
+        // The drops, with no lock held, in order.
+        done.clear();
+        true
+    });
+    if reused != Ok(true) {
+        let mut done = Vec::new();
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            take_done(&mut retired, finished, |e| e.0, &mut done);
+        }
+        drop(done);
+    }
+    let mut release_done: Vec<ReleaseEntry> = Vec::new();
+    {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            return;
+        }
+        take_done(&mut retired, finished, |e| e.0, &mut release_done);
+    }
+    if release_done.is_empty() {
+        return;
+    }
+    let batch_bytes = release_done.iter().fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+    if crate::perf_flags::opt_release_held()
+        && batch_bytes <= REAPER_BYTE_BUDGET
+        && let Some(tx) = reaper_tx()
+    {
+        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
+        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
+            if let Err(
+                std::sync::mpsc::TrySendError::Full((bytes, batch))
+                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
+            ) = tx.try_send((batch_bytes, release_done))
+            {
+                if bytes != 0 {
+                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                }
+                drop(batch);
+            }
+            return;
+        }
+        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+    }
+    drop(release_done);
+}
+
+#[cfg(test)]
+mod bury_tests {
+    use super::take_done;
+
+    #[test]
+    fn take_done_is_partition_without_new_lists() {
+        let mut seed = 12345u64;
+        for round in 0..300 {
+            let n = round % 40;
+            let list: Vec<(u64, u32)> = (0..n)
+                .map(|i| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 33) % 20, i as u32)
+                })
+                .collect();
+            let finished = (round as u64) % 22;
+            let (want_done, want_keep): (Vec<_>, Vec<_>) = list.clone().into_iter().partition(|e| e.0 <= finished);
+            let mut keep = list.clone();
+            let mut done = vec![(99, 999)];
+            take_done(&mut keep, finished, |e| e.0, &mut done);
+            assert_eq!(done[0], (99, 999), "appends");
+            assert_eq!(&done[1..], &want_done[..]);
+            assert_eq!(keep, want_keep);
+        }
+    }
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
@@ -1935,6 +2054,108 @@ pub fn on_frame_thread(start: fn()) {
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// What the layer's background workers call to be placed
+/// (`LARP_BACKGROUND_APART`, `larp-hle`'s placement): `true` keeps the
+/// calling thread off the processors the title's threads are bound to,
+/// `false` lets it run on all of the process's processors again.
+static ON_BACKGROUND_THREAD: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Sets what each of the layer's background workers calls to be placed.
+pub fn on_background_thread(place: fn(bool)) {
+    let _ = ON_BACKGROUND_THREAD.set(place);
+}
+
+/// Places the calling thread, one of the layer's background workers
+/// (pipeline compiles, the blob writer, the COM reaper): apart from the
+/// title's processors (`apart`) or on all of the process's. Nothing where
+/// no placement was set.
+pub(crate) fn background_thread(apart: bool) {
+    if let Some(place) = ON_BACKGROUND_THREAD.get() {
+        place(apart);
+    }
+}
+
+/// The priority `LARP_CHAIN_PRIORITY` asks for the threads that stand in
+/// the title's frame chain ([`chain_thread`]), as `SetThreadPriority`
+/// takes it: `above` (`THREAD_PRIORITY_ABOVE_NORMAL`, 1) or `highest`
+/// (`THREAD_PRIORITY_HIGHEST`, 2); `None` when unset (the default) or any
+/// other word, which leaves their priority as the system gives it.
+fn chain_priority_from(value: Option<&std::ffi::OsStr>) -> Option<i32> {
+    match larp_core::switch::word_in("LARP_CHAIN_PRIORITY", value, &["above", "highest"]) {
+        Some("above") => Some(1),
+        Some("highest") => Some(2),
+        _ => None,
+    }
+}
+
+/// `LARP_CHAIN_PRIORITY`, read once ([`chain_priority_from`]).
+fn chain_priority() -> Option<i32> {
+    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let priority = chain_priority_from(std::env::var_os("LARP_CHAIN_PRIORITY").as_deref());
+        if let Some(priority) = priority {
+            tracing::info!(
+                priority,
+                "thread priority: the relay, its helper, the lander and the memory value watcher run above the \
+                 normal priority (LARP_CHAIN_PRIORITY)"
+            );
+        }
+        priority
+    })
+}
+
+/// [`frame_thread`] for a thread of the layer's that the title's frame
+/// waits on: the relay (it sets the fences the title signalled on a queue,
+/// and stores the bottom-of-pipe writes, once the card has run the work
+/// before them; the title's render thread spins on a fence's memory with
+/// `Sleep(0)` until then), the helper that sends what queues held once a
+/// landing met their waits, the watcher of the memory value a queue stands
+/// at (the title's CPU gate word: the frame's graphics lists wait for it),
+/// and the lander (it gives landed lists back, which the title's next
+/// lists are made from). Each blocks most of the time and runs briefly
+/// when woken.
+///
+/// They are bound where the title's threads run ([`frame_thread`]), and
+/// at the normal priority a woken one waits for a processor behind the
+/// title's busy threads (its recording threads, its job workers), while
+/// the title's thread that waits for it spins. With `LARP_CHAIN_PRIORITY`
+/// ([`chain_priority`]) each runs above the normal priority, so its wake
+/// takes a processor at once. Nothing they do or order changes; only when
+/// they run.
+pub(crate) fn chain_thread() {
+    frame_thread();
+    if let Some(priority) = chain_priority() {
+        // SAFETY: the calling thread's own pseudo handle.
+        let set = unsafe {
+            windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::System::Threading::GetCurrentThread(),
+                windows::Win32::System::Threading::THREAD_PRIORITY(priority),
+            )
+        };
+        if let Err(e) = set {
+            tracing::warn!(error = %e, priority, "thread priority: not set for a thread of the frame chain (LARP_CHAIN_PRIORITY)");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chain_priority_tests {
+    use super::chain_priority_from;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_chain_priority_is_off_unless_a_word_asks_for_it() {
+        let read = |v: &str| chain_priority_from(Some(OsStr::new(v)));
+        assert_eq!(chain_priority_from(None), None, "unset");
+        assert_eq!(read(""), None);
+        assert_eq!(read("above"), Some(1));
+        assert_eq!(read(" Highest\r"), Some(2));
+        for other in ["1", "on", "time-critical", "normal"] {
+            assert_eq!(read(other), None, "{other:?}");
+        }
     }
 }
 
@@ -6698,7 +6919,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
-    frame_thread();
+    chain_thread();
     loop {
         let landed = {
             let mut line = line();
@@ -6720,7 +6941,7 @@ fn lander() {
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
-    frame_thread();
+    chain_thread();
     loop {
         {
             let mut line = line();
@@ -6808,7 +7029,7 @@ struct RelayFetch {
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
 fn relay_worker() {
-    frame_thread();
+    chain_thread();
     let Some(host) = host() else {
         return;
     };
