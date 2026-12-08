@@ -258,6 +258,20 @@ fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
+    // With mouse and keyboard, the four-way right-stick icons mean the camera (the
+    // mouse): they keep their stick picture even when keys push the right stick.
+    let four_way_right = controls.len() == 4
+        && [
+            PadControl::RightStickUp,
+            PadControl::RightStickDown,
+            PadControl::RightStickLeft,
+            PadControl::RightStickRight,
+        ]
+        .iter()
+        .all(|c| controls.contains(c));
+    if bound.is_some() && four_way_right {
+        return None;
+    }
     controls
         .iter()
         .map(|&control| match bound {
@@ -1064,6 +1078,25 @@ mod tests {
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
         // Not bound (the right stick is the mouse): the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
+        // Keys bound to right-stick directions name one direction, not the four-way camera icon.
+        let rs = vec![
+            (PadControl::RightStickUp, vec![b'I']),
+            (PadControl::RightStickDown, vec![b'K']),
+            (PadControl::RightStickLeft, vec![b'J']),
+            (PadControl::RightStickRight, vec![b'L']),
+        ];
+        assert_eq!(labels_for(Some(&rs), &[PadControl::RightStickLeft]), Some(vec!["J"]));
+        assert_eq!(
+            labels_for(Some(&rs), &[PadControl::RightStickLeft, PadControl::RightStickRight]),
+            Some(vec!["J", "L"])
+        );
+        let four = [
+            PadControl::RightStickUp,
+            PadControl::RightStickLeft,
+            PadControl::RightStickDown,
+            PadControl::RightStickRight,
+        ];
+        assert_eq!(labels_for(Some(&rs), &four), None);
         // Without bindings, the stand-in pad's keys.
         assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
     }

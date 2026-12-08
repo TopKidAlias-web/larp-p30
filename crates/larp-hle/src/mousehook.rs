@@ -129,6 +129,7 @@ pub fn active() -> bool {
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
+    log_hud_changes();
     let open = is_radial_wheel_active();
     RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
@@ -246,6 +247,105 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             (block as *mut u8).add(0x94).write(1);
         }
     });
+}
+
+/// HUD components (joaat hashes, `LARP_QTE_HUD=0x1234abcd,0x...`) that mark a
+/// quick-time event or minigame: while one is shown the mouse drives the right
+/// stick instead of the camera, as if `right_stick_mouse` were held.
+static QTE_HUD: LazyLock<Vec<u32>> = LazyLock::new(|| {
+    let list: Vec<u32> = std::env::var("LARP_QTE_HUD")
+        .ok()
+        .map(|v| parse_hash_list(&v))
+        .unwrap_or_default();
+    if !list.is_empty() {
+        tracing::info!(hashes = ?list.iter().map(|h| format!("{h:#010x}")).collect::<Vec<_>>(), "mouse camera: quick-time HUD components (LARP_QTE_HUD)");
+    }
+    list
+});
+
+fn parse_hash_list(text: &str) -> Vec<u32> {
+    text.split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| {
+            let t = t.trim_start_matches("0x").trim_start_matches("0X");
+            u32::from_str_radix(t, 16).ok()
+        })
+        .collect()
+}
+
+/// `LARP_HUD_LOG=1`: logs every HUD component that appears or goes away (its
+/// joaat hash), to find the one a quick-time event shows (for `LARP_QTE_HUD`).
+static HUD_LOG: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("LARP_HUD_LOG").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off" | "false" | "no"))
+});
+static HUD_LOG_LAST_US: AtomicU64 = AtomicU64::new(0);
+static HUD_SHOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Whether the title is in play: no frontend, pause or system pause, and a player.
+unsafe fn in_play(base: usize) -> bool {
+    // SAFETY: the caller's `base` is the known build; the RVAs lie in its `.data`.
+    unsafe {
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
+            && *((base + USER_PAUSE) as *const u8) == 0
+            && *((base + MENU_PAUSE) as *const u8) == 0
+            && *((base + SYS_PAUSE) as *const u8) == 0
+            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+    }
+}
+
+/// Whether a quick-time event's HUD component (`LARP_QTE_HUD`) is shown in play.
+pub fn qte_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || QTE_HUD.is_empty() {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for the known build.
+    unsafe {
+        if !in_play(base) {
+            return false;
+        }
+        let Some((entries, count)) = hud_table(base) else { return false };
+        QTE_HUD.iter().any(|&h| hud_comp_visible(base, entries, count, h))
+    }
+}
+
+/// `LARP_HUD_LOG`: every 100 ms, the HUD components shown now against the last
+/// look; each change is one log line.
+fn log_hud_changes() {
+    if !*HUD_LOG {
+        return;
+    }
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let now = now_us();
+    if now.saturating_sub(HUD_LOG_LAST_US.load(Ordering::Relaxed)) < 100_000 {
+        return;
+    }
+    HUD_LOG_LAST_US.store(now, Ordering::Relaxed);
+    let mut shown = Vec::new();
+    // SAFETY: `BASE` is set only for the known build; each entry is read through checked pointers.
+    unsafe {
+        if !in_play(base) {
+            return;
+        }
+        let Some((entries, count)) = hud_table(base) else { return };
+        for i in 0..count {
+            let hash = ((entries + (i * 16) as u64) as *const u32).read_unaligned();
+            if hud_comp_visible(base, entries, count, hash) {
+                shown.push(hash);
+            }
+        }
+    }
+    let mut last = HUD_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let added: Vec<String> = shown.iter().filter(|h| !last.contains(h)).map(|h| format!("{h:#010x}")).collect();
+    let removed: Vec<String> = last.iter().filter(|h| !shown.contains(h)).map(|h| format!("{h:#010x}")).collect();
+    if !added.is_empty() || !removed.is_empty() {
+        tracing::info!(?added, ?removed, shown = shown.len(), "hud log (LARP_HUD_LOG): components shown changed");
+    }
+    *last = shown;
 }
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
@@ -374,7 +474,13 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{parse_direct_camera, parse_hash_list};
+
+    #[test]
+    fn qte_hud_hashes_parse_with_or_without_0x() {
+        assert_eq!(parse_hash_list("0x2c790e9c, 1c46ad2;bad"), vec![0x2c79_0e9c, 0x01c4_6ad2]);
+        assert!(parse_hash_list("").is_empty());
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

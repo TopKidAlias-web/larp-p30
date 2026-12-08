@@ -343,6 +343,41 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Alt",
     },
     ControlMeta {
+        key: "qte_click",
+        aliases: &[],
+        label: "Quick-time click",
+        about: "In a quick-time event (LARP_QTE_HUD) the mouse steers the right stick and this key presses the click it asks for (qte_click_button, default right stick click).",
+        default_text: "Space",
+    },
+    ControlMeta {
+        key: "right_stick_up",
+        aliases: &[],
+        label: "Right stick up (quick-time events)",
+        about: "Hold to push the right stick up, for quick-time events and minigames that ask for a right-stick direction; their prompt shows this key.",
+        default_text: "I",
+    },
+    ControlMeta {
+        key: "right_stick_down",
+        aliases: &[],
+        label: "Right stick down (quick-time events)",
+        about: "Hold to push the right stick down, for quick-time events and minigames that ask for a right-stick direction; their prompt shows this key.",
+        default_text: "K",
+    },
+    ControlMeta {
+        key: "right_stick_left",
+        aliases: &[],
+        label: "Right stick left (quick-time events)",
+        about: "Hold to push the right stick left, for quick-time events and minigames that ask for a right-stick direction; their prompt shows this key.",
+        default_text: "J",
+    },
+    ControlMeta {
+        key: "right_stick_right",
+        aliases: &[],
+        label: "Right stick right (quick-time events)",
+        about: "Hold to push the right stick right, for quick-time events and minigames that ask for a right-stick direction; their prompt shows this key.",
+        default_text: "L",
+    },
+    ControlMeta {
         key: "walk",
         aliases: &[],
         label: "Walk (hold)",
@@ -527,6 +562,19 @@ struct Bindings {
     move_down: Vec<u8>,
     move_left: Vec<u8>,
     move_right: Vec<u8>,
+    /// Right-stick directions on keys (quick-time events, minigames): I / K / J / L by
+    /// default, `right_stick_up` / `_down` / `_left` / `_right` in controls.ini.
+    rs_up: Vec<u8>,
+    rs_down: Vec<u8>,
+    rs_left: Vec<u8>,
+    rs_right: Vec<u8>,
+    /// The sprint keys (Xbox A on foot); `sprint_auto_tap = 1` taps A while one is held.
+    sprint_vks: Vec<u8>,
+    sprint_auto_tap: bool,
+    /// In a quick-time event (`LARP_QTE_HUD`): these keys press `qte_click_bits` (default
+    /// Space -> right stick click), while the mouse drives the right stick.
+    qte_click_vks: Vec<u8>,
+    qte_click_bits: u32,
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
@@ -971,6 +1019,26 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_down: key_list(custom, &["movedown", "move_down"], b'S'),
         move_left: key_list(custom, &["moveleft", "move_left"], b'A'),
         move_right: key_list(custom, &["moveright", "move_right"], b'D'),
+        rs_up: key_list(custom, &["right_stick_up"], b'I'),
+        rs_down: key_list(custom, &["right_stick_down"], b'K'),
+        rs_left: key_list(custom, &["right_stick_left"], b'J'),
+        rs_right: key_list(custom, &["right_stick_right"], b'L'),
+        sprint_vks: key_for(&["a", "sprint"], 0x10),
+        sprint_auto_tap: custom
+            .get("sprint_auto_tap")
+            .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
+        qte_click_vks: key_list(custom, &["qte_click"], 0x20),
+        qte_click_bits: custom.get("qte_click_button").map_or(RIGHT_STICK, |v| {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "a" => A,
+                "b" => B,
+                "x" => X,
+                "y" => Y,
+                "ls" => LEFT_STICK,
+                "none" | "off" => 0,
+                _ => RIGHT_STICK,
+            }
+        }),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
@@ -1962,6 +2030,12 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
         (C::LeftStickRight, cfg.move_right.clone()),
+        // Quick-time events and minigames that ask for one right-stick direction show
+        // the key that pushes it (the four-way "look around" icon stays the mouse).
+        (C::RightStickUp, cfg.rs_up.clone()),
+        (C::RightStickDown, cfg.rs_down.clone()),
+        (C::RightStickLeft, cfg.rs_left.clone()),
+        (C::RightStickRight, cfg.rs_right.clone()),
     ]
 }
 
@@ -2834,7 +2908,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
     // steers the 360-degree analog right stick directly with the mouse.
-    let rs_mouse_held = direct_active
+    // A quick-time event's HUD (`LARP_QTE_HUD`) is shown: the mouse is the right stick.
+    let qte_mode = direct_active && captured && !map_open && crate::mousehook::qte_active();
+    let rs_mouse_held = qte_mode
+        || direct_active
         && captured
         && cfg.right_stick_mouse_vk != 0
         && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
@@ -2858,6 +2935,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
+
+    if qte_mode && any_bound_vk_held(keys, mb, &cfg.qte_click_vks) {
+        buttons |= cfg.qte_click_bits;
+    }
+    // Hold to sprint: on foot in play, a held sprint key taps A (70 ms down, 70 ms up).
+    if cfg.sprint_auto_tap
+        && !driving
+        && !flying
+        && !qte_mode
+        && direct_active
+        && crate::mousehook::camera_live()
+        && any_bound_vk_held(keys, mb, &cfg.sprint_vks)
+        && (super::now() / 70_000) % 2 == 1
+    {
+        buttons &= !A;
+    }
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -2976,7 +3069,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        (rx, ry) = normalize_unit_circle(
+            on_any(&cfg.rs_right) - on_any(&cfg.rs_left),
+            on_any(&cfg.rs_up) - on_any(&cfg.rs_down),
+        );
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -3422,6 +3518,14 @@ mod tests {
             move_down: vec![b'S'],
             move_left: vec![b'A'],
             move_right: vec![b'D'],
+            rs_up: vec![b'I'],
+            rs_down: vec![b'K'],
+            rs_left: vec![b'J'],
+            rs_right: vec![b'L'],
+            sprint_vks: vec![0x10],
+            sprint_auto_tap: false,
+            qte_click_vks: vec![0x20],
+            qte_click_bits: RIGHT_STICK,
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
             walk_vks: Vec::new(),
@@ -3463,8 +3567,9 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        // One right-stick direction (quick-time events) names its key.
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
     }
 
     #[test]
