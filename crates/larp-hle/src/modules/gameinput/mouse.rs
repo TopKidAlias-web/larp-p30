@@ -2318,6 +2318,15 @@ pub fn handle_window_message(
         }
     }
     if on_map {
+        // The map draws its own cursor: no Windows pointer (nor its busy
+        // spinner) over it.
+        if message == wm::WM_SETCURSOR
+            && !crate::mapmouse::wheel_only()
+            && (lparam as u16) == wm::HTCLIENT as u16
+        {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
+        }
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);

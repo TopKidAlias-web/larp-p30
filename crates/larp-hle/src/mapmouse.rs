@@ -207,19 +207,40 @@ fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -
     ]
 }
 
+/// A wide stage's hover point (authored 3840x2160 units) in output pixels:
+/// x from the left of the centered 16:9 box, scaled by the output's width.
+fn map_wide_point_to_output(point: [f32; 2], output: (u32, u32)) -> [f32; 2] {
+    let (w, h) = (output.0 as f32, output.1 as f32);
+    let left = (w - (h * 16.0 / 9.0).min(w)) * 0.5;
+    [left + point[0] * w / 3840.0, point[1] * h / 2160.0]
+}
+
 unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
     // The title passes a temporary stack copy in r8, leaving the cursor's
     // stored coordinates and its drawing unchanged.
     let at = unsafe { (*regs).r8 };
     let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
-    // Only a virtual stage the title really lays out on: without one (this
-    // build never activates it) the title's own wide layout already gives
-    // output coordinates, and converting them moved the map cursor away
-    // from the mouse.
-    let Some(stage) = larp_gpu::hud_layout::active_virtual_size() else { return };
+    let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
+        .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
     if !ptr_ok(at) { return; }
     let point = at as *mut f32;
-    let converted = map_stage_to_output(unsafe { [point.read(), point.add(1).read()] }, stage, output);
+    let raw = unsafe { [point.read(), point.add(1).read()] };
+    // A wide stage: the cursor is drawn at the left of a centered 16:9 box
+    // plus its authored 3840-wide position times the window's width over
+    // 3840 (see `stage_norm`), so the point under it is found the same way.
+    let converted = if stage.0 * 9 > stage.1 * 16 {
+        map_wide_point_to_output(raw, output)
+    } else {
+        map_stage_to_output(raw, stage, output)
+    };
+    {
+        static LAST_US: AtomicU64 = AtomicU64::new(0);
+        let now = now_us();
+        if now.saturating_sub(LAST_US.load(Ordering::Relaxed)) >= 1_000_000 {
+            LAST_US.store(now, Ordering::Relaxed);
+            tracing::info!(raw_x = raw[0], raw_y = raw[1], out_x = converted[0], out_y = converted[1], ?stage, "map hover point");
+        }
+    }
     unsafe { point.write(converted[0]); point.add(1).write(converted[1]); }
 }
 
@@ -414,6 +435,8 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     let norm = cursor_norm();
     // SAFETY: `rdx` points to the call's `[f32; 4]` cursor buffer on the stack.
     unsafe {
+        let title = (regs.rdx as *const [f32; 2]).read_unaligned();
+        tracing::info!(title_x = title[0], title_y = title[1], mouse_x = norm[0], mouse_y = norm[1], "map cursor centring");
         (regs.rdx as *mut [f32; 2]).write_unaligned(norm);
         if HELPERS_OK.load(Ordering::Relaxed) && ((regs.rcx + 0x159) as *const u8).read() == 0 {
             type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
@@ -1196,6 +1219,13 @@ mod tests {
         ui.push(Press::RightTrigger, 10);
         assert_eq!(ui.pulses.len(), 1);
         assert_eq!(ui.pulses[0].start_us, 10);
+    }
+
+    #[test]
+    fn a_wide_hover_point_lands_under_the_drawn_cursor() {
+        assert_eq!(map_wide_point_to_output([0.0, 0.0], (5120, 1440)), [1280.0, 0.0]);
+        assert_eq!(map_wide_point_to_output([960.0, 1080.0], (5120, 1440)), [2560.0, 720.0]);
+        assert_eq!(map_wide_point_to_output([1920.0, 2160.0], (2560, 1440)), [1280.0, 1440.0]);
     }
 
     #[test]
