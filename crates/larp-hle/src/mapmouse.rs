@@ -171,6 +171,10 @@ static LOGGED_ZOOM: AtomicBool = AtomicBool::new(false);
 /// The Windows cursor over the window, as a share of its client area.
 static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
+/// The mouse as a plain fraction of the window (no stage mapping): where on
+/// the screen it is, for routines that measure in the map camera's own viewport.
+static WINDOW_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
+static WINDOW_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
 /// The mouse has moved on the open map: the map's cursor follows it.
 static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
@@ -257,17 +261,6 @@ fn convert_map_point(at: u64, what: &'static str) {
     convert_map_point_with(at, what, map_stage_to_output);
 }
 
-/// The centered authored point placed on the whole wide stage (its pixels,
-/// not the output's): the world-point routine a waypoint takes measures there.
-/// Fed output pixels it put the waypoint at two thirds of the mouse's x.
-fn map_stage_to_full_stage(point: [f32; 2], stage: (u32, u32), _output: (u32, u32)) -> [f32; 2] {
-    let (sw, sh) = (stage.0 as f32, stage.1 as f32);
-    let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
-    let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
-    let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
-    [point[0] * scale + ox, point[1] * scale + oy]
-}
-
 fn convert_map_point_with(at: u64, what: &'static str, convert: fn([f32; 2], (u32, u32), (u32, u32)) -> [f32; 2]) {
     let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
     let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
@@ -297,8 +290,40 @@ unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
 
 /// The world point under the cursor (`0x2324f00` → `0x2a7eb60`, its copy in
 /// rdx): where a waypoint goes.
+///
+/// `0x2a7eb60(viewport, point, z, out)` hands the point to `0x2a7d690`, which
+/// takes `2 x / [viewport + 0x19a44]`: pixels of the map camera's viewport,
+/// whose size the viewport holds at `+0x19a44` / `+0x19a48`. The point is set
+/// to the mouse's window fraction times that size, so it is the spot under
+/// the mouse whatever the stage and output are.
 unsafe extern "C" fn map_world_point_coordinates(regs: *mut Regs) {
-    convert_map_point_with(unsafe { (*regs).rdx }, "world point", map_stage_to_full_stage);
+    // SAFETY: `callhook`'s saved volatile registers.
+    let (viewport, at) = unsafe { ((*regs).rcx, (*regs).rdx) };
+    if !CURSOR_ACTIVE.load(Ordering::Relaxed) || !ptr_ok(viewport) || !ptr_ok(at) {
+        return;
+    }
+    // SAFETY: the title's live viewport context and the call's stack copy.
+    unsafe {
+        let size = ((viewport + 0x19a44) as *const [f32; 2]).read_unaligned();
+        if !(size[0].is_finite() && size[1].is_finite() && size[0] > 1.0 && size[1] > 1.0) {
+            return;
+        }
+        let window = [
+            f32::from_bits(WINDOW_NX.load(Ordering::Relaxed)),
+            f32::from_bits(WINDOW_NY.load(Ordering::Relaxed)),
+        ];
+        let point = at as *mut f32;
+        let raw = [point.read(), point.add(1).read()];
+        let set = [window[0] * size[0], window[1] * size[1]];
+        point.write(set[0]);
+        point.add(1).write(set[1]);
+        static LAST_US: AtomicU64 = AtomicU64::new(0);
+        let now = now_us();
+        if now.saturating_sub(LAST_US.load(Ordering::Relaxed)) >= 1_000_000 {
+            LAST_US.store(now, Ordering::Relaxed);
+            tracing::info!(vp_w = size[0], vp_h = size[1], raw_x = raw[0], raw_y = raw[1], set_x = set[0], set_y = set[1], win_x = window[0], win_y = window[1], "map world point under the mouse");
+        }
+    }
 }
 
 /// A click's pick under the cursor (`0x23241d0` → `0x2324400`, its copy in
@@ -893,6 +918,17 @@ impl Ui {
     }
 }
 
+fn store_window_fraction(hwnd: HWND, x: i32, y: i32) {
+    let mut rect = RECT::default();
+    // SAFETY: a plain query on a live window.
+    if unsafe { wm::GetClientRect(hwnd, &mut rect) } == 0 { return; }
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    if w > 0 && h > 0 {
+        WINDOW_NX.store((x as f32 / w as f32).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        WINDOW_NY.store((y as f32 / h as f32).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
 fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
     let mut rect = RECT::default();
     // SAFETY: a plain query on a live window.
@@ -1008,6 +1044,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
             CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            store_window_fraction(hwnd, x, y);
             {
                 // Once a second while the map is open: where the mouse is,
                 // to line the drawn cursor up with it on a wide window.
@@ -1311,12 +1348,6 @@ mod tests {
         ui.push(Press::RightTrigger, 10);
         assert_eq!(ui.pulses.len(), 1);
         assert_eq!(ui.pulses[0].start_us, 10);
-    }
-
-    #[test]
-    fn the_world_point_is_measured_on_the_whole_wide_stage() {
-        assert_eq!(map_stage_to_full_stage([0.0, 0.0], (7680, 2160), (5120, 1440)), [1920.0, 0.0]);
-        assert_eq!(map_stage_to_full_stage([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [3840.0, 1080.0]);
     }
 
     #[test]
