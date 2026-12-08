@@ -807,7 +807,18 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
+    (w > 0 && h > 0).then(|| stage_norm(x, y, w, h))
+}
+
+/// The title lays out its map cursor on a 16:9 stage drawn centered on a
+/// wider window, so a window position is taken relative to that stage:
+/// the cursor then sits under the mouse instead of being squeezed toward
+/// the middle.
+fn stage_norm(x: i32, y: i32, w: i32, h: i32) -> [f32; 2] {
+    let (w, h) = (w as f32, h as f32);
+    let stage_w = (h * 16.0 / 9.0).min(w);
+    let left = (w - stage_w) * 0.5;
+    [((x as f32 - left) / stage_w).clamp(0.0, 1.0), (y as f32 / h).clamp(0.0, 1.0)]
 }
 
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
@@ -1171,6 +1182,15 @@ mod tests {
         ui.push(Press::RightTrigger, 10);
         assert_eq!(ui.pulses.len(), 1);
         assert_eq!(ui.pulses[0].start_us, 10);
+    }
+
+    #[test]
+    fn a_wide_window_maps_the_mouse_onto_the_centered_stage() {
+        assert_eq!(stage_norm(2560, 720, 5120, 1440), [0.5, 0.5]);
+        assert_eq!(stage_norm(1280, 0, 5120, 1440), [0.0, 0.0]);
+        assert_eq!(stage_norm(3840, 1440, 5120, 1440), [1.0, 1.0]);
+        assert_eq!(stage_norm(0, 0, 5120, 1440), [0.0, 0.0]);
+        assert_eq!(stage_norm(1280, 720, 2560, 1440), [0.5, 0.5]);
     }
 
     #[test]
