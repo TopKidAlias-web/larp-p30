@@ -4016,6 +4016,16 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// With `LARP_ASK_SPANS_AT_RECORD=1`: per host copy (by pointer), the
+    /// span of every range of a `Step::Refresh` in `copies`, kept as each
+    /// is pushed ([`HostList::defer_refresh`]): what the submission's one
+    /// write-watch asking reads instead of walking every step. Emptied with
+    /// `copies` (only [`Deferred::clear`] empties either).
+    refresh_spans: FastMap<usize, (std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// With `LARP_STEP_SUMMARY=1`: what `copies` amounts to for the
+    /// submission's checks, kept as each step is pushed
+    /// ([`Deferred::push_step`]). Emptied with `copies`.
+    summary: StepSummary,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -4065,6 +4075,300 @@ struct Deferred {
     ends_at_write: bool,
 }
 
+/// Widens the span kept for `shadow` in `spans` to cover `[from, to)`, or
+/// keeps `[from, to)` as its first (`Deferred::refresh_spans`).
+fn widen_span(
+    spans: &mut FastMap<usize, (std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    from: usize,
+    to: usize,
+) {
+    let span = spans
+        .entry(std::sync::Arc::as_ptr(shadow) as usize)
+        .or_insert_with(|| (shadow.clone(), from, to));
+    widen(&mut span.1, &mut span.2, from, to);
+}
+
+/// `[*low, *high)` widened to cover `[from, to)` as well.
+fn widen(low: &mut usize, high: &mut usize, from: usize, to: usize) {
+    *low = (*low).min(from);
+    *high = (*high).max(to);
+}
+
+#[cfg(test)]
+mod step_summary_tests {
+    use super::{
+        FastMap, Step, StepFrom, StepSummary, WHY_RUN, blocked_by_steps, footprint_add, footprint_join, merge_span,
+        touches,
+    };
+
+    /// A small generator (xorshift).
+    struct Gen(u64);
+    impl Gen {
+        fn next(&mut self, m: u64) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % m.max(1)) as usize
+        }
+    }
+
+    /// Ranges in order, joined (as the flights' `written`).
+    fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        ranges.retain(|r| r.0 < r.1);
+        footprint_join(&mut ranges);
+        ranges
+    }
+
+    /// Steps of the kinds that need no host copy, at random.
+    fn steps(g: &mut Gen, n: usize, runs: bool) -> Vec<Step> {
+        (0..n)
+            .map(|_| {
+                let a = 0x10000 + g.next(1 << 16) * 16;
+                let b = 0x10000 + g.next(1 << 16) * 16;
+                let len = g.next(2048);
+                match g.next(if runs { 6 } else { 5 }) {
+                    0 => Step::Copy(a, b, len, StepFrom::CopyRegion),
+                    1 => Step::Fill(a, b, len, StepFrom::FillTable),
+                    2 => Step::HostRead(b, len, Box::new(|| {})),
+                    3 | 4 => Step::Host(Box::new(|| {})),
+                    _ => Step::Run(Box::new(|| {})),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn footprint_join_matches_a_plain_sort_and_join() {
+        let mut g = Gen(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..500 {
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            let mut pushed: Vec<(usize, usize)> = Vec::new();
+            for _ in 0..g.next(60) {
+                let from = g.next(1 << 14);
+                let to = from + g.next(300);
+                footprint_add(&mut pushed, from, to);
+                ranges.push((from, to));
+            }
+            footprint_join(&mut pushed);
+            // The reference: every non-empty range, sorted, joined.
+            let mut reference: Vec<(usize, usize)> = Vec::new();
+            ranges.retain(|r| r.0 < r.1);
+            ranges.sort_unstable();
+            for (from, to) in ranges.iter().copied() {
+                match reference.last_mut() {
+                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                    _ => reference.push((from, to)),
+                }
+            }
+            assert_eq!(pushed, reference);
+            // The same points covered as by the ranges themselves.
+            for x in 0..(1 << 14) + 300 {
+                let a = ranges.iter().any(|r| r.0 <= x && x < r.1);
+                let b = pushed.iter().any(|r| r.0 <= x && x < r.1);
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    /// Where the summary decides, it decides as the walk of the steps.
+    #[test]
+    fn summary_decides_as_the_walk_of_the_steps() {
+        let mut g = Gen(0x2545_f491_4f6c_dd1d);
+        let (mut decided, mut walked) = (0, 0);
+        for round in 0..2000 {
+            let n = g.next(40);
+            let list = steps(&mut g, n, round % 3 == 0);
+            let mut summary = StepSummary::default();
+            for (i, step) in list.iter().enumerate() {
+                summary.note(step, i);
+            }
+            if round % 7 != 0 {
+                summary.seal();
+            }
+            let written = joined(
+                (0..g.next(8))
+                    .map(|_| {
+                        let from = 0x10000 + g.next(1 << 16) * 16;
+                        (from, from + g.next(4096))
+                    })
+                    .collect(),
+            );
+            let by_copy: Vec<(usize, usize, usize)> = written.iter().map(|&(a, b)| (1, a, b)).collect();
+            let walk = blocked_by_steps(&written, &by_copy, &list).map(|r| r.0);
+            if written.is_empty() {
+                assert_eq!(walk, None);
+                continue;
+            }
+            if summary.runs {
+                assert_eq!(walk, Some(WHY_RUN), "round {round}");
+                decided += 1;
+            } else if summary.clear_of(&written) {
+                assert_eq!(walk, None, "round {round}");
+                decided += 1;
+            } else {
+                walked += 1;
+            }
+            // Unsealed: never decides by ranges.
+            if !summary.sealed {
+                assert!(!summary.clear_of(&written));
+            }
+            // The footprint holds exactly the ranges the walk reads.
+            let touched = list.iter().any(|s| match s {
+                &Step::Copy(dst, src, len, _) => touches(&written, src, src + len) || touches(&written, dst, dst + len),
+                &Step::Fill(_, src, len, _) | &Step::HostRead(src, len, _) => touches(&written, src, src + len),
+                _ => false,
+            });
+            if summary.sealed {
+                assert_eq!(!touched, summary.clear_of(&written), "round {round}");
+            }
+        }
+        assert!(decided > 100 && walked > 100, "{decided} decided, {walked} walked");
+    }
+
+    #[test]
+    fn gpu_write_indices_and_clear() {
+        let mut summary = StepSummary::default();
+        let list = [Step::Host(Box::new(|| {})), Step::Run(Box::new(|| {})), Step::Copy(16, 64, 8, StepFrom::CopyResource)];
+        for (i, step) in list.iter().enumerate() {
+            summary.note(step, i);
+        }
+        assert!(summary.runs);
+        assert!(summary.gpu_writes.is_empty());
+        assert_eq!(summary.footprint, vec![(64, 72), (16, 24)]);
+        summary.seal();
+        assert_eq!(summary.footprint, vec![(16, 24), (64, 72)]);
+        assert!(summary.sealed);
+        summary.clear();
+        assert!(!summary.runs && !summary.sealed && summary.footprint.is_empty() && summary.spans.is_empty());
+    }
+
+    /// The spans per copy merged list by list keep the order of each copy's
+    /// first refresh across the lists, and the same spans, as the walk of
+    /// every step (`stale_under_flights`).
+    #[test]
+    fn spans_merged_per_list_match_the_walk_in_order() {
+        use std::sync::Arc;
+        let copies: Vec<Arc<u32>> = (0..6).map(Arc::new).collect();
+        let mut g = Gen(0x1234_5678_9abc_def1);
+        for _ in 0..300 {
+            let lists: Vec<Vec<(usize, usize, usize)>> = (0..g.next(5))
+                .map(|_| {
+                    (0..g.next(30))
+                        .map(|_| {
+                            let a = g.next(1 << 20);
+                            (g.next(6), a, a + g.next(4096))
+                        })
+                        .collect()
+                })
+                .collect();
+            let pending = |c: usize| c % 3 != 0;
+            // The walk: every step, first appearance order, linear search.
+            let mut walk: Vec<(Arc<u32>, usize, usize)> = Vec::new();
+            for steps in &lists {
+                for &(c, a, b) in steps {
+                    if !pending(c) {
+                        continue;
+                    }
+                    match walk.iter_mut().find(|s| Arc::ptr_eq(&s.0, &copies[c])) {
+                        Some(s) => (s.1, s.2) = (s.1.min(a), s.2.max(b)),
+                        None => walk.push((copies[c].clone(), a, b)),
+                    }
+                }
+            }
+            // Per list as kept at record time, then merged.
+            let mut merged: Vec<(Arc<u32>, usize, usize)> = Vec::new();
+            let mut at: FastMap<usize, usize> = FastMap::default();
+            for steps in &lists {
+                let mut kept: Vec<(Arc<u32>, usize, usize)> = Vec::new();
+                let mut kept_at: FastMap<usize, usize> = FastMap::default();
+                for &(c, a, b) in steps {
+                    merge_span(&mut kept, &mut kept_at, &copies[c], a, b);
+                }
+                for (c, a, b) in &kept {
+                    if pending(**c as usize) {
+                        merge_span(&mut merged, &mut at, c, *a, *b);
+                    }
+                }
+            }
+            let key = |v: &[(Arc<u32>, usize, usize)]| v.iter().map(|(c, a, b)| (**c, *a, *b)).collect::<Vec<_>>();
+            assert_eq!(key(&walk), key(&merged));
+        }
+    }
+}
+
+#[cfg(test)]
+mod refresh_span_tests {
+    use super::widen;
+    use std::collections::BTreeMap;
+
+    /// The submission's spans per copy, walked step by step (as without
+    /// `LARP_ASK_SPANS_AT_RECORD`).
+    fn by_steps(lists: &[Vec<(usize, usize, usize)>]) -> BTreeMap<usize, (usize, usize)> {
+        let mut spans = BTreeMap::new();
+        for steps in lists {
+            for &(copy, address, len) in steps {
+                let span = spans.entry(copy).or_insert((address, address + len));
+                *span = (span.0.min(address), span.1.max(address + len));
+            }
+        }
+        spans
+    }
+
+    /// The same, from each list's spans kept as its steps were pushed, then
+    /// merged per copy (as with the switch on).
+    fn by_lists(lists: &[Vec<(usize, usize, usize)>]) -> BTreeMap<usize, (usize, usize)> {
+        let mut spans = BTreeMap::new();
+        for steps in lists {
+            let mut kept: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            for &(copy, address, len) in steps {
+                let span = kept.entry(copy).or_insert((address, address + len));
+                widen(&mut span.0, &mut span.1, address, address + len);
+            }
+            for (copy, (from, to)) in kept {
+                let span = spans.entry(copy).or_insert((from, to));
+                widen(&mut span.0, &mut span.1, from, to);
+            }
+        }
+        spans
+    }
+
+    #[test]
+    fn spans_kept_per_list_merge_to_the_spans_of_every_step() {
+        // A small generator: copies, ranges in any order, lists of any size.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m) as usize
+        };
+        for _ in 0..200 {
+            let mut lists: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+            for _ in 0..next(6) {
+                let mut steps = Vec::new();
+                for _ in 0..next(40) {
+                    let copy = next(5);
+                    let address = 0x1000 + next(1 << 20);
+                    let len = next(4096);
+                    steps.push((copy, address, len));
+                }
+                lists.push(steps);
+            }
+            assert_eq!(by_steps(&lists), by_lists(&lists));
+        }
+    }
+
+    #[test]
+    fn widen_covers_both_ranges() {
+        let (mut low, mut high) = (100, 200);
+        widen(&mut low, &mut high, 150, 300);
+        assert_eq!((low, high), (100, 300));
+        widen(&mut low, &mut high, 10, 20);
+        assert_eq!((low, high), (10, 300));
+    }
+}
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
@@ -4074,6 +4378,126 @@ impl Deferred {
         self.upload_bytes += size;
         self.uploads.push(buffer);
     }
+
+    /// Pushes `step` to `copies`, noting it in the summary with
+    /// `LARP_STEP_SUMMARY=1`. Every step goes in through here.
+    fn push_step(&mut self, step: Step) {
+        if crate::perf_flags::step_summary() {
+            self.summary.note(&step, self.copies.len());
+        }
+        self.copies.push(step);
+    }
+}
+
+/// `LARP_STEP_SUMMARY`: a list's steps (`Deferred::copies`) as the
+/// submission's checks against the flights in the air read them, kept as
+/// each step is pushed (on the recording thread, under the list's lock
+/// already held), so the submitting thread does not walk every step of
+/// every list for them (about 14,000 a frame in the open world, five to
+/// eight times a submission).
+///
+/// Every check that reads it decides as the walk of the steps would: it
+/// only says where nothing of a list's can meet the flights' writes (or
+/// where a step that may write title memory anywhere decides alone), and
+/// the steps are walked as before otherwise.
+#[derive(Default)]
+struct StepSummary {
+    /// A `Step::Run` (work that may write title memory anywhere).
+    runs: bool,
+    /// The title ranges `[from, to)` the steps read or write on the CPU, as
+    /// the checks against the flights read them: a title buffer copy's
+    /// source and destination, a fill's source, a host read's source, a
+    /// refresh's and an exact refresh's range. Pushed in order (a range
+    /// that meets the last one widens it), sorted and joined at the list's
+    /// close ([`StepSummary::seal`]).
+    footprint: Vec<(usize, usize)>,
+    /// `footprint` is sorted and joined, and no step was pushed since.
+    sealed: bool,
+    /// Where the `Step::GpuWrite`s are in `copies`, in order.
+    gpu_writes: Vec<usize>,
+    /// Per host copy, in the order of its first refresh (`Step::Refresh` or
+    /// `Step::Exact`): the span of its refreshed ranges.
+    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Where each copy (by pointer) is in `spans`.
+    span_at: FastMap<usize, usize>,
+}
+
+impl StepSummary {
+    /// Notes `step`, to be pushed at `index` of the list's steps.
+    fn note(&mut self, step: &Step, index: usize) {
+        match step {
+            &Step::Copy(dst, src, len, _) => {
+                footprint_add(&mut self.footprint, src, src.saturating_add(len));
+                footprint_add(&mut self.footprint, dst, dst.saturating_add(len));
+            }
+            &Step::Fill(_, src, len, _) | &Step::HostRead(src, len, _) => {
+                footprint_add(&mut self.footprint, src, src.saturating_add(len));
+            }
+            Step::Refresh(shadow, address, len, _) | Step::Exact(shadow, address, len, _) => {
+                let (from, to) = (*address, address.saturating_add(*len));
+                footprint_add(&mut self.footprint, from, to);
+                merge_span(&mut self.spans, &mut self.span_at, shadow, from, to);
+            }
+            Step::GpuWrite(..) => self.gpu_writes.push(index),
+            Step::Run(_) => self.runs = true,
+            Step::Host(_) => {}
+        }
+        self.sealed = false;
+    }
+
+    /// At the list's close: `footprint` sorted and joined.
+    fn seal(&mut self) {
+        footprint_join(&mut self.footprint);
+        self.sealed = true;
+    }
+
+    /// Whether the summary says the list's CPU steps touch nothing of
+    /// `written` (in order, joined): only once sealed.
+    fn clear_of(&self, written: &[(usize, usize)]) -> bool {
+        self.sealed && !self.footprint.iter().any(|&(from, to)| touches(written, from, to))
+    }
+
+    fn clear(&mut self) {
+        self.runs = false;
+        self.footprint.reuse();
+        self.sealed = false;
+        self.gpu_writes.reuse();
+        self.spans.reuse();
+        self.span_at.reuse();
+    }
+}
+
+/// `[from, to)` added to `footprint` ([`StepSummary`]): merged into the
+/// last range if it meets or touches it; an empty range is left out (it
+/// touches nothing).
+fn footprint_add(footprint: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    if let Some(last) = footprint.last_mut()
+        && from <= last.1
+        && last.0 <= to
+    {
+        widen(&mut last.0, &mut last.1, from, to);
+        return;
+    }
+    footprint.push((from, to));
+}
+
+/// `ranges` sorted and joined where they overlap or touch, in place.
+fn footprint_join(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable();
+    let mut out = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if out > 0 && from <= ranges[out - 1].1 {
+            ranges[out - 1].1 = ranges[out - 1].1.max(to);
+        } else {
+            ranges[out] = (from, to);
+            out += 1;
+        }
+    }
+    ranges.truncate(out);
 }
 
 impl Deferred {
@@ -4090,6 +4514,8 @@ impl Deferred {
             copies_held,
             held,
             refreshed,
+            refresh_spans,
+            summary,
             textures,
             writes,
             backs,
@@ -4117,6 +4543,8 @@ impl Deferred {
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        refresh_spans.reuse();
+        summary.clear();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -5475,6 +5903,24 @@ fn plan_card_order(runs: &[&HostList]) {
         }
         (line.written.clone(), line.by_copy.clone(), owners)
     };
+    // `LARP_STEP_SUMMARY`: the plan below stays empty where a list's step
+    // may write title memory anywhere (the walk returns at it), and where
+    // no title range of any list's CPU steps meets the flights' writes
+    // (every step is passed over then, and no fill is counted).
+    if crate::perf_flags::step_summary() {
+        let mut all_sealed = true;
+        let mut any_run = false;
+        let mut any_met = false;
+        for list in runs {
+            let deferred = list.deferred();
+            any_run |= deferred.summary.runs;
+            all_sealed &= deferred.summary.sealed;
+            any_met |= !deferred.summary.clear_of(&written);
+        }
+        if any_run || (all_sealed && !any_met) {
+            return;
+        }
+    }
     let any_written = |from: usize, to: usize| touches(&written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
@@ -6004,8 +6450,21 @@ fn blocked_by(
         return None;
     }
     let mut read_stat: Option<Option<usize>> = None;
+    let summary = crate::perf_flags::step_summary();
     for list in runs {
         let deferred = list.deferred();
+        // `LARP_STEP_SUMMARY`: as the walk of the list's steps decides. A
+        // step that may write title memory anywhere is `WHY_RUN` whatever
+        // came before it in the list; steps none of whose title ranges
+        // meet `written` block nothing.
+        if summary {
+            if deferred.summary.runs {
+                return Some(WHY_RUN);
+            }
+            if deferred.summary.clear_of(written) {
+                continue;
+            }
+        }
         if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
@@ -6036,6 +6495,21 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    // `LARP_STEP_SUMMARY`: each list's spans per copy, kept in the order of
+    // the copy's first refresh, merged in list order: the same spans in
+    // the same order as the walk of every step below.
+    if crate::perf_flags::step_summary() {
+        let mut at: FastMap<usize, usize> = FastMap::default();
+        for list in runs {
+            for (shadow, from, to) in &list.deferred().summary.spans {
+                if shadow.writes_pending() {
+                    merge_span(&mut spans, &mut at, shadow, *from, *to);
+                }
+            }
+        }
+        let mut runs_left = 512;
+        return spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+    }
     for list in runs {
         for step in &list.deferred().copies {
             // A range brought up to date exactly by the engine's size
@@ -6062,6 +6536,28 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // there.
     let mut runs_left = 512;
     spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+}
+
+/// `shadow`'s span `[from, to)` merged into `spans` (widening its entry,
+/// found through `at`, or pushed after the others).
+fn merge_span<T>(
+    spans: &mut Vec<(std::sync::Arc<T>, usize, usize)>,
+    at: &mut FastMap<usize, usize>,
+    shadow: &std::sync::Arc<T>,
+    from: usize,
+    to: usize,
+) {
+    let key = std::sync::Arc::as_ptr(shadow) as *const () as usize;
+    match at.get(&key) {
+        Some(&i) => {
+            let span = &mut spans[i];
+            widen(&mut span.1, &mut span.2, from, to);
+        }
+        None => {
+            at.insert(key, spans.len());
+            spans.push((shadow.clone(), from, to));
+        }
+    }
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -6734,10 +7230,23 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             (address, address + len),
         );
     };
+    let summary = crate::perf_flags::step_summary();
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
+        {
+            let deferred = list.deferred();
+            if summary {
+                // `LARP_STEP_SUMMARY`: the declarations where they are, in order.
+                for &at in &deferred.summary.gpu_writes {
+                    if let Some(Step::GpuWrite(shadow, address, len)) = deferred.copies.get(at) {
+                        add(shadow, *address, *len);
+                    }
+                }
+            } else {
+                for step in &deferred.copies {
+                    if let Step::GpuWrite(shadow, address, len) = step {
+                        add(shadow, *address, *len);
+                    }
+                }
             }
         }
         // What the list's card copies write ([`copy_late`]).
@@ -10075,8 +10584,22 @@ impl Host {
                 let (spans, ranges) = &mut *cell.borrow_mut();
                 spans.reuse();
                 ranges.reuse();
+                // `LARP_ASK_SPANS_AT_RECORD`: each list's spans, kept as its
+                // refreshes were pushed, merged per copy: the same spans as
+                // the walk of every step below, one entry per copy and list.
+                let at_record = crate::perf_flags::ask_spans_at_record();
                 for list in runs {
-                    for step in &list.deferred().copies {
+                    let deferred = list.deferred();
+                    if at_record {
+                        for (&key, (shadow, from, to)) in &deferred.refresh_spans {
+                            if !shadow.unwatched() {
+                                let span = spans.entry(key).or_insert((*from, *to));
+                                widen(&mut span.0, &mut span.1, *from, *to);
+                            }
+                        }
+                        continue;
+                    }
+                    for step in &deferred.copies {
                         if let Step::Refresh(shadow, address, len, _) = step
                             && !shadow.unwatched()
                         {
@@ -10225,8 +10748,7 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
-        batch.refreshes.reuse();
-        batch.index.reuse();
+        batch.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
@@ -10979,7 +11501,15 @@ impl HostList {
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
-        self.deferred().at_close.run(true);
+        {
+            let mut deferred = self.deferred();
+            deferred.at_close.run(true);
+            // `LARP_STEP_SUMMARY`: the steps are all in (a step pushed
+            // after this unseals it).
+            if crate::perf_flags::step_summary() {
+                deferred.summary.seal();
+            }
+        }
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
@@ -11652,9 +12182,7 @@ impl HostList {
     /// in one run (6.8 MB; "moves 19 ms" with the refreshes' own reads).
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize, from: StepFrom) {
         let mut deferred = self.deferred();
-        deferred
-            .copies
-            .push(Step::Copy(dst as usize, src as usize, len, from));
+        deferred.push_step(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -11797,7 +12325,7 @@ impl HostList {
         if deferred.at_close.hold(dst as usize, src as usize, len, from) {
             return;
         }
-        deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
+        deferred.push_step(Step::Fill(dst as usize, src as usize, len, from));
     }
 
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
@@ -11828,9 +12356,12 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len, ask));
+            deferred.push_step(Step::Refresh(shadow.clone(), address, len, ask));
+            // `LARP_ASK_SPANS_AT_RECORD`: the copy's span widened by this
+            // range, as the submission's walk of the steps would.
+            if crate::perf_flags::ask_spans_at_record() {
+                widen_span(&mut deferred.refresh_spans, shadow, address, address + len);
+            }
         }
     }
 
@@ -11849,7 +12380,7 @@ impl HostList {
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
         if deferred.refreshed.insert(key) {
-            deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
+            deferred.push_step(Step::Exact(shadow.clone(), address, len, ask));
         }
     }
 
@@ -11861,9 +12392,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        self.deferred().push_step(Step::GpuWrite(shadow.clone(), address, len));
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -12069,7 +12598,7 @@ impl HostList {
             // list's last run (mesh dispatches: the largest group count
             // asked for, the groups asked in all; with the card's copy, as
             // the list's end copied them here): taken, then zeroed.
-            deferred.copies.push(Step::Host(Box::new(move || unsafe {
+            deferred.push_step(Step::Host(Box::new(move || unsafe {
                 let words = at as *mut u32;
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
                 MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
@@ -12313,6 +12842,25 @@ impl HostList {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
+    /// [`HostList::keep`] of a pipeline and of its root signature, under one
+    /// lock (`LARP_PIPELINE_NAME_ONCE`). Whether this was the list's first
+    /// hold of `pipeline` since its reset: only then has its name to be
+    /// noted ([`HostList::used_pipeline`]), as a later bind of it would
+    /// note the name it noted.
+    pub(crate) fn keep_pipeline(&self, pipeline: &impl Interface, root: &impl Interface) -> bool {
+        let mut deferred = self.deferred();
+        let first = deferred.kept_ids.insert(pipeline.as_raw() as usize);
+        if first && let Ok(object) = pipeline.cast::<windows::core::IUnknown>() {
+            deferred.kept.push(object);
+        }
+        if deferred.kept_ids.insert(root.as_raw() as usize)
+            && let Ok(object) = root.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        first
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         let mut deferred = self.deferred();
@@ -12369,23 +12917,21 @@ impl HostList {
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.push_step(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work)));
+        self.deferred().push_step(Step::Host(Box::new(work)));
     }
 
     /// As [`HostList::defer_host`], recording the title-memory range
     /// `[src, src + len)` read by `work` so late-wait / relay waits for
     /// in-flight writes to that range.
     pub(crate) fn defer_host_read(&self, src: *const u8, len: usize, work: impl Fn() + Send + 'static) {
-        self.deferred()
-            .copies
-            .push(Step::HostRead(src as usize, len, Box::new(work)));
+        self.deferred().push_step(Step::HostRead(src as usize, len, Box::new(work)));
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
@@ -12420,6 +12966,11 @@ impl HostList {
         crate::passrec::submitted(self);
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // `LARP_STEP_PLAN_SKIP`: with nothing planned for the card (no flight
+        // in the air writes what the submission reads, or the plan is off),
+        // no step is looked up in the plan. Only `plan_card_order` fills it,
+        // before the steps run, so it stays empty for the whole loop.
+        let plan_empty = crate::perf_flags::step_plan_skip() && PLANNED.with(|p| p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -12453,10 +13004,15 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if let Some((source, dest, extra)) = (!plan_empty)
+                        .then(|| {
+                            PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                                Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                                _ => None,
+                            })
+                        })
+                        .flatten()
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -12490,10 +13046,15 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if let Some((shadow, chunk, at, from)) = (!plan_empty)
+                        .then(|| {
+                            PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                                Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                                _ => None,
+                            })
+                        })
+                        .flatten()
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -12526,38 +13087,40 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if !plan_empty {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -12653,6 +13216,10 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// With `LARP_BATCH_LAST_HIT=1`: the copy (by pointer) last found or
+    /// made by [`Batch::entry`], and where it is in `refreshes`; checked
+    /// against `refreshes` before use, so a stale one is only a miss.
+    last: Option<(usize, usize)>,
 }
 
 /// What a batch has gathered for one copy.
@@ -12676,6 +13243,17 @@ impl Batch {
     /// The copy's entry, made if it has none.
     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        // `LARP_BATCH_LAST_HIT`: the copy asked last, where `refreshes`
+        // still holds it there (the index would say the same place: each
+        // copy is in `refreshes` once).
+        let last_hit = crate::perf_flags::batch_last_hit();
+        if last_hit
+            && let Some((k, at)) = self.last
+            && k == key
+            && self.refreshes.get(at).is_some_and(|g| std::sync::Arc::as_ptr(&g.shadow) as usize == key)
+        {
+            return &mut self.refreshes[at];
+        }
         let at = match self.index.get(&key) {
             Some(&at) => at,
             None => {
@@ -12693,7 +13271,17 @@ impl Batch {
                 self.refreshes.len() - 1
             }
         };
+        if last_hit {
+            self.last = Some((key, at));
+        }
         &mut self.refreshes[at]
+    }
+
+    /// Emptied for the next submission, capacity kept ([`Reuse`]).
+    fn reuse(&mut self) {
+        self.refreshes.reuse();
+        self.index.reuse();
+        self.last = None;
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize, ask: Ask) {
@@ -12732,6 +13320,7 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        self.last = None;
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -12792,6 +13381,7 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
+        self.last = None;
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {

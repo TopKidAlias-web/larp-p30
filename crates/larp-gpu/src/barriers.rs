@@ -1008,6 +1008,141 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// `LARP_BARRIER_COALESCE=1` (off by default): the global barriers of one
+/// title `Barrier` call (its buffer entries, [`read`]) are coalesced before
+/// they reach the host ([`coalesce_globals`]), and the legacy
+/// `ResourceBarrier` path drops repeats of the same all-resource UAV or
+/// aliasing barrier in one call (`crate::list` `barrier`). Nothing is
+/// ordered less: only barriers another barrier of the same call already
+/// does the whole of are left out.
+pub(crate) fn coalesce_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_coalesce(std::env::var("LARP_BARRIER_COALESCE").ok().as_deref());
+        if on {
+            tracing::info!(
+                "barriers: coalesced (LARP_BARRIER_COALESCE=1): in one title barrier call, a global barrier another \
+                 of the same call covers is left out; repeated all-resource UAV and aliasing barriers in one legacy \
+                 call are passed once"
+            );
+        }
+        on
+    })
+}
+
+fn parse_coalesce(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Since the start, with [`coalesce_on`]: title barrier calls, the global
+/// barriers they would have given the host, and those left out (legacy
+/// calls' repeats included, `crate::list`).
+pub(crate) static COALESCED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Counts a coalescing of `before` barriers to `after`, and every 2^16
+/// calls says the totals (an INFO line, so a release build shows it).
+pub(crate) fn coalesced(before: usize, after: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let calls = COALESCED[0].fetch_add(1, Relaxed) + 1;
+    COALESCED[1].fetch_add(before as u64, Relaxed);
+    COALESCED[2].fetch_add(before.saturating_sub(after) as u64, Relaxed);
+    if calls.is_multiple_of(1 << 16) {
+        tracing::info!(
+            calls,
+            globals = COALESCED[1].load(Relaxed),
+            left_out = COALESCED[2].load(Relaxed),
+            "barriers: coalesced so far (LARP_BARRIER_COALESCE)"
+        );
+    }
+}
+
+/// Whether sync scope `h` contains every stage of `g`. ALL contains every
+/// stage; otherwise by bits (a stage a combined bit such as ALL_SHADING
+/// stands for is not looked into: never a wrong yes). SPLIT is no scope and
+/// is covered only by itself.
+fn sync_covers(h: u32, g: u32) -> bool {
+    const SPLIT: u32 = 0x8000_0000;
+    if h == g {
+        return true;
+    }
+    if (h | g) & SPLIT != 0 {
+        return false;
+    }
+    if h & SYNC_ALL != 0 {
+        return true;
+    }
+    if g & SYNC_ALL != 0 {
+        return false;
+    }
+    g & !h == 0
+}
+
+/// Whether access set `h` of a global barrier contains every access of
+/// `g`: COMMON is any access; NO_ACCESS is covered only by itself.
+fn access_covers(h: u32, g: u32) -> bool {
+    if h == g {
+        return true;
+    }
+    if h == ACCESS_NO_ACCESS || g == ACCESS_NO_ACCESS {
+        return false;
+    }
+    if h == ACCESS_COMMON {
+        return true;
+    }
+    if g == ACCESS_COMMON {
+        return false;
+    }
+    g & !h == 0
+}
+
+/// Whether global barrier `h` does all `g` does: it waits for every stage
+/// `g` waits for, holds every stage `g` holds, makes visible every access
+/// `g` makes visible, to every access `g` makes it visible to. Two
+/// barriers of one `Barrier` call stand at the same point of the list, so
+/// `g` beside `h` orders nothing more.
+fn global_covers(h: &Global, g: &Global) -> bool {
+    sync_covers(h.sync[0], g.sync[0])
+        && sync_covers(h.sync[1], g.sync[1])
+        && access_covers(h.access[0], g.access[0])
+        && access_covers(h.access[1], g.access[1])
+}
+
+/// The most distinct global barriers of one call compared with each other;
+/// past it only exact repeats are left out (the comparison is quadratic and
+/// runs on the recording thread).
+const COALESCE_COMPARED: usize = 64;
+
+/// Leaves out of `globals` (the global barriers of one `Barrier` call) each
+/// exact repeat of an earlier one, and each one another of them covers
+/// ([`global_covers`]). Those kept keep the title's order (barriers of one
+/// call have no order among them). Two distinct barriers can cover each
+/// other (ALL with and without other stage bits): of such the first is
+/// kept. Covering is transitive, so a barrier left out is covered by one
+/// kept, and a non-empty list stays non-empty.
+pub(crate) fn coalesce_globals(globals: &mut Vec<Global>) {
+    if globals.len() < 2 {
+        return;
+    }
+    let mut unique: Vec<Global> = Vec::with_capacity(globals.len().min(16));
+    for g in globals.iter() {
+        if !unique.contains(g) {
+            unique.push(*g);
+        }
+    }
+    if unique.len() <= COALESCE_COMPARED {
+        let out = |i: usize, j: usize| {
+            j != i && global_covers(&unique[j], &unique[i]) && (j < i || !global_covers(&unique[i], &unique[j]))
+        };
+        let keep: Vec<bool> = (0..unique.len()).map(|i| !(0..unique.len()).any(|j| out(i, j))).collect();
+        let mut at = 0;
+        unique.retain(|_| {
+            at += 1;
+            keep[at - 1]
+        });
+    }
+    *globals = unique;
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1024,6 +1159,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        // After `widen` and `host_access`: what is coalesced is what the
+        // host would be given.
+        if coalesce_on() {
+            let before = read.kept.len();
+            coalesce_globals(&mut read.kept);
+            coalesced(before, read.kept.len());
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1602,5 +1744,118 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    fn g(sync: [u32; 2], access: [u32; 2]) -> Global {
+        Global { sync, access }
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_asked() {
+        assert!(!parse_coalesce(None));
+        assert!(!parse_coalesce(Some("")));
+        assert!(!parse_coalesce(Some("0")));
+        assert!(!parse_coalesce(Some("off")));
+        assert!(parse_coalesce(Some("1")));
+        assert!(parse_coalesce(Some(" on ")));
+    }
+
+    #[test]
+    fn exact_repeats_are_passed_once() {
+        let uav = g([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
+        let mut v = vec![uav; 30];
+        coalesce_globals(&mut v);
+        assert_eq!(v, vec![uav]);
+    }
+
+    #[test]
+    fn a_covered_barrier_goes_and_its_cover_stays() {
+        let narrow = g([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        let wide = g(
+            [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING],
+            [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
+        );
+        let mut v = vec![narrow, wide, narrow];
+        coalesce_globals(&mut v);
+        assert_eq!(v, vec![wide]);
+        let mut v = vec![narrow, FULL];
+        coalesce_globals(&mut v);
+        assert_eq!(v, vec![FULL]);
+    }
+
+    #[test]
+    fn barriers_neither_covers_both_stay() {
+        // Compute writes to compute reads; copy writes to pixel reads: neither does the other's.
+        let a = g([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        let b = g([SYNC_COPY, SYNC_ALL_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]);
+        let mut v = vec![a, b];
+        coalesce_globals(&mut v);
+        assert_eq!(v, vec![a, b]);
+        // Wider stages but narrower accesses is no cover.
+        let c = g([SYNC_ALL, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]);
+        let mut v = vec![a, c];
+        coalesce_globals(&mut v);
+        assert_eq!(v, vec![a, c]);
+    }
+
+    #[test]
+    fn any_access_covers_named_accesses_and_not_the_other_way() {
+        let any = g([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_COMMON, ACCESS_COMMON]);
+        let named = g([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
+        assert!(global_covers(&any, &named));
+        assert!(!global_covers(&named, &any));
+        let mut v = vec![named, any];
+        coalesce_globals(&mut v);
+        assert_eq!(v, vec![any]);
+    }
+
+    #[test]
+    fn no_access_is_covered_only_by_itself() {
+        assert!(access_covers(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS));
+        assert!(!access_covers(ACCESS_COMMON, ACCESS_NO_ACCESS));
+        assert!(!access_covers(ACCESS_NO_ACCESS, ACCESS_COMMON));
+    }
+
+    #[test]
+    fn barriers_that_cover_each_other_keep_the_first() {
+        // ALL with and without another bit: each covers the other.
+        let a = g([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
+        let b = g([SYNC_ALL | SYNC_COPY, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
+        let mut v = vec![b, a];
+        coalesce_globals(&mut v);
+        assert_eq!(v, vec![b]);
+    }
+
+    #[test]
+    fn what_is_left_out_is_covered_by_what_is_kept() {
+        // Every subset of a small set of barriers: nothing is lost.
+        let pool = [
+            g([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]),
+            g([SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]),
+            g([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]),
+            g([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE]),
+            g([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]),
+            g([SYNC_ALL | SYNC_COPY, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]),
+            g([SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COMMON, ACCESS_COMMON]),
+        ];
+        for mask in 1u32..(1 << pool.len()) {
+            let given: Vec<Global> = (0..pool.len()).filter(|i| mask & (1 << i) != 0).map(|i| pool[i]).collect();
+            let mut kept = given.clone();
+            coalesce_globals(&mut kept);
+            assert!(!kept.is_empty());
+            for x in &given {
+                assert!(kept.iter().any(|k| global_covers(k, x)), "{x:?} lost from {given:?}: {kept:?}");
+            }
+            for k in &kept {
+                assert!(given.contains(k));
+            }
+            // Something that orders execute-indirect still does.
+            assert_eq!(given.iter().any(Global::orders_indirect), kept.iter().any(Global::orders_indirect));
+        }
     }
 }

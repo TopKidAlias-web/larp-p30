@@ -3248,10 +3248,21 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            if crate::perf_flags::pipeline_name_once() {
+                // `LARP_PIPELINE_NAME_ONCE`: both held under one lock, and
+                // the name noted at the list's first hold of the pipeline
+                // only (its set of names is the same: the list's reset
+                // empties both). The title may release the pipeline before
+                // it submits the list: held as below.
+                if list.keep_pipeline(&p.pso, &p.root) {
+                    list.used_pipeline(&p.name);
+                }
+            } else {
+                list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
