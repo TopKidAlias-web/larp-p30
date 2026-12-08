@@ -221,8 +221,11 @@ unsafe extern "C" fn map_cursor_norm_returned(_rax: u64, slot: *mut u64) {
     unsafe {
         let raw = ((cursor + 0x140) as *const [f32; 2]).read_unaligned();
         let was = (out as *const [f32; 2]).read_unaligned();
-        let px = map_stage_to_output(raw, stage, output);
-        let norm = [px[0] / output.0 as f32, px[1] / output.1 as f32];
+        let _ = output;
+        let norm = [
+            f32::from_bits(WINDOW_NX.load(Ordering::Relaxed)),
+            f32::from_bits(WINDOW_NY.load(Ordering::Relaxed)),
+        ];
         (out as *mut [f32; 2]).write_unaligned(norm);
         tracing::info!(raw_x = raw[0], raw_y = raw[1], was_x = was[0], was_y = was[1], now_x = norm[0], now_y = norm[1], "map cursor fraction converted (press)");
     }
@@ -242,6 +245,7 @@ fn ptr_ok(at: u64) -> bool {
 }
 
 /// Convert the centered authored stage into the map camera's output pixels.
+#[cfg_attr(not(test), allow(dead_code))]
 fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -> [f32; 2] {
     let (sw, sh) = (stage.0 as f32, stage.1 as f32);
     let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
@@ -258,10 +262,23 @@ fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -
 /// Measured at 5120x1440 on the 7680x2160 stage: the title's point is
 /// 1.5 x mouse - 1920, which this conversion inverts exactly.
 fn convert_map_point(at: u64, what: &'static str) {
-    convert_map_point_with(at, what, map_stage_to_output);
+    convert_map_point_with(at, what, mouse_on_stage);
+}
+
+/// The mouse's window fraction on the whole stage: the map camera's viewport
+/// is the stage's size (measured: 7680x2160 at 5120x1440), and its routines
+/// take pixels of it, so this is the spot under the mouse. The old
+/// `map_stage_to_output` gave output pixels, which on that viewport are two
+/// thirds of the way, the click's pick far to the left.
+fn mouse_on_stage(_raw: [f32; 2], stage: (u32, u32), _output: (u32, u32)) -> [f32; 2] {
+    [
+        f32::from_bits(WINDOW_NX.load(Ordering::Relaxed)) * stage.0 as f32,
+        f32::from_bits(WINDOW_NY.load(Ordering::Relaxed)) * stage.1 as f32,
+    ]
 }
 
 fn convert_map_point_with(at: u64, what: &'static str, convert: fn([f32; 2], (u32, u32), (u32, u32)) -> [f32; 2]) {
+    if !CURSOR_ACTIVE.load(Ordering::Relaxed) { return; }
     let Some(&output) = larp_core::NATIVE_OUTPUT.get() else { return };
     let Some(stage) = larp_gpu::hud_layout::active_virtual_size()
         .or_else(|| crate::modules::d3d12x::selected_virtual_size(output)) else { return };
