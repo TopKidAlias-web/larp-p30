@@ -127,6 +127,29 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// With the sums on, the windows from one present to the next whose lists
+/// take timestamps: one in `LARP_CARD_TIMES_EVERY` (unset, 0 or 1: every
+/// one). A list takes them or not as a whole, by the window of its first
+/// mark; the sums are over the windows that took them, and the time
+/// between lists only between lists of one window ([`between`]). So one
+/// run measures the card's time by what ran while the frames it does not
+/// sample pay one atomic load a list for it.
+fn every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES_EVERY").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1).max(1)
+    })
+}
+
+/// Presents since the start ([`frame`]): the window lists are recorded in.
+static WINDOW: AtomicU64 = AtomicU64::new(0);
+
+/// Whether lists begun now take timestamps ([`every`]).
+#[inline(always)]
+fn sampled(window: u64) -> bool {
+    window % every() == 0
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
@@ -153,11 +176,20 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// Frames presented since the last report, sampled or not: what the sums
+/// of the host's own clock ([`crate::framewaits`] and the others reported
+/// with these) are divided by, which count every frame.
+static ALL_FRAMES: AtomicU64 = AtomicU64::new(0);
+
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
     if times() {
-        FRAMES.fetch_add(1, Ordering::Relaxed);
+        ALL_FRAMES.fetch_add(1, Ordering::Relaxed);
+        // The window that ends here was summed if it was sampled.
+        if sampled(WINDOW.fetch_add(1, Ordering::Relaxed)) {
+            FRAMES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -199,8 +231,10 @@ struct Marks {
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
-    /// at its first mark.
+    /// at its first mark, or the sums are on and its window sampled.
     on: bool,
+    /// The window of its first mark ([`every`]).
+    window: u64,
     /// Timestamps the close copied out (0: none): one for each mark and
     /// the close's.
     closed: usize,
@@ -217,6 +251,9 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// This recording takes no timestamps (its first mark said so): later
+    /// marks return at once.
+    off: std::sync::atomic::AtomicBool,
     marks: Mutex<Marks>,
 }
 
@@ -231,6 +268,7 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        self.off.store(false, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
@@ -287,6 +325,9 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     if !on() {
         return;
     }
+    if list.zones.off.load(Ordering::Relaxed) {
+        return;
+    }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
@@ -311,13 +352,16 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        let window = WINDOW.load(Ordering::Relaxed);
+        m.window = window;
+        m.on = (times() && sampled(window)) || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
         }
     }
     if !m.on {
+        zones.off.store(true, Ordering::Relaxed);
         return;
     }
     if m.marks.len() == limit() {
@@ -765,6 +809,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             end,
             sent,
             last: m.marks[m.marks.len() - 1].name.clone(),
+            window: m.window,
         });
     }
     if !larp_tracy::ON || !larp_tracy::connected() {
@@ -830,6 +875,8 @@ struct Span {
     end: u64,
     sent: Sending,
     last: Cow<'static, str>,
+    /// The window its list was begun in ([`every`]).
+    window: u64,
 }
 
 /// A host queue's lists landed since the last report, and of those before
@@ -840,11 +887,13 @@ struct Spans {
     reach: u64,
     last: Cow<'static, str>,
     submission: u64,
+    /// The window of the list that reached furthest.
+    window: u64,
 }
 
 /// [`Spans`] per host queue.
 static SPANS: [Mutex<Spans>; 2] =
-    [const { Mutex::new(Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0 }) }; 2];
+    [const { Mutex::new(Spans { spans: Vec::new(), reach: 0, last: Cow::Borrowed(""), submission: 0, window: 0 }) }; 2];
 
 /// The time on a host queue that no landed list's timestamps cover
 /// ([`between`]).
@@ -901,7 +950,10 @@ fn between(queue: usize, late: u64) -> Gaps {
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
     for s in landed {
-        if spans.reach != 0 && s.start > spans.reach {
+        // Sampled one window in several, the time from the last list of one
+        // to the first of the next holds the lists of those not sampled.
+        let adjacent = every() == 1 || s.window == spans.window;
+        if spans.reach != 0 && s.start > spans.reach && adjacent {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
             let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
@@ -931,7 +983,7 @@ fn between(queue: usize, late: u64) -> Gaps {
             }
         }
         if s.end >= spans.reach {
-            (spans.reach, spans.last, spans.submission) = (s.end, s.last, s.sent.submission);
+            (spans.reach, spans.last, spans.submission, spans.window) = (s.end, s.last, s.sent.submission, s.window);
         }
     }
     gaps
@@ -953,6 +1005,7 @@ pub(crate) fn report() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+    let every_frame = ALL_FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
     // The draws again by the program of their last stage: one pixel
@@ -1033,10 +1086,11 @@ pub(crate) fn report() {
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
-        "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
+        "the card's time by what ran (LARP_CARD_TIMES, one frame in {}), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
          program where there is one), the heaviest thirty of {} as ms a frame: {}",
+        every(),
         queues[0].0,
         queues[0].1,
         queues[1].0,
@@ -1046,9 +1100,9 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
-    crate::framewaits::report(frames);
-    crate::tablefill::report(frames);
-    crate::descriptor::stage::ways::report(frames);
+    crate::framewaits::report(every_frame);
+    crate::tablefill::report(every_frame);
+    crate::descriptor::stage::ways::report(every_frame);
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
