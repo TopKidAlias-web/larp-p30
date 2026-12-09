@@ -49,11 +49,15 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// The title's own `Sleep` (its polls where a pool ran out, or at a
+    /// fence; argument: the place in its image). Noted under
+    /// `LARP_SPIKE_MS` only.
+    TitleSleep,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; KINDS] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -66,6 +70,7 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::TitleSleep,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -97,7 +102,7 @@ struct Slot {
 }
 
 /// Kinds of [`Doing`].
-const KINDS: usize = 12;
+const KINDS: usize = 13;
 
 static SLOT: [Slot; SLOTS] = [const {
     Slot {
@@ -186,6 +191,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::TitleSleep => at!("the title's Sleep"),
     })
 }
 
@@ -226,6 +232,10 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
 /// `LARP_SPIKE_MS`: a frame that took longer than this many milliseconds
 /// from the present before it is said with where our threads waited in it
 /// ([`presented`]). 0 or unset: off, and nothing is timed.
+pub(crate) fn spikes_on() -> bool {
+    spike_ms() != 0
+}
+
 fn spike_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -245,6 +255,123 @@ struct Last {
     waits: Vec<[u64; KINDS]>,
     frames: u64,
     said: u64,
+    /// Every thread of the process: its handle, where it started, and its
+    /// cycles at the last present ([`Cycles`]).
+    cycles: Cycles,
+}
+
+/// The process's threads and the processor cycles each had used at the last
+/// present (`QueryThreadCycleTime`), found again every [`FIND_EVERY`]
+/// presents.
+#[derive(Default)]
+struct Cycles {
+    threads: std::collections::HashMap<u32, (usize, usize, u64)>,
+}
+
+const FIND_EVERY: u64 = 120;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationThread(thread: isize, class: u32, info: *mut std::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+}
+
+impl Cycles {
+    /// Opens the threads not yet known and closes those gone.
+    fn find(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenThread, THREAD_QUERY_INFORMATION};
+        // SAFETY: a snapshot read and closed here; handles kept in the map
+        // and closed when their thread is gone.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return;
+            }
+            let me = GetCurrentProcessId();
+            let mut alive = std::collections::HashSet::new();
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut ok = Thread32First(snap, &mut entry) != 0;
+            while ok {
+                if entry.th32OwnerProcessID == me {
+                    let id = entry.th32ThreadID;
+                    alive.insert(id);
+                    if let std::collections::hash_map::Entry::Vacant(v) = self.threads.entry(id) {
+                        let h = OpenThread(THREAD_QUERY_INFORMATION, 0, id);
+                        if !h.is_null() {
+                            let mut start = 0usize;
+                            NtQueryInformationThread(h as isize, 9, (&raw mut start).cast(), 8, std::ptr::null_mut());
+                            v.insert((h as usize, start, cycles_of(h as usize)));
+                        }
+                    }
+                }
+                ok = Thread32Next(snap, &mut entry) != 0;
+            }
+            CloseHandle(snap);
+            self.threads.retain(|id, t| {
+                let keep = alive.contains(id);
+                if !keep {
+                    CloseHandle(t.0 as _);
+                }
+                keep
+            });
+        }
+    }
+
+    /// Each thread's cycles since the last call, and the counts kept.
+    fn since(&mut self) -> Vec<(u64, u32, usize)> {
+        self.threads
+            .iter_mut()
+            .map(|(&id, t)| {
+                let now = cycles_of(t.0);
+                let d = now.saturating_sub(t.2);
+                t.2 = now;
+                (d, id, t.1)
+            })
+            .collect()
+    }
+}
+
+/// A thread's processor cycles so far.
+fn cycles_of(handle: usize) -> u64 {
+    let mut c = 0u64;
+    // SAFETY: an open thread handle.
+    unsafe { QueryThreadCycleTime(handle as isize, &mut c) };
+    c
+}
+
+/// Where `address` lies: a module's file name and the offset in it.
+fn place_of(address: usize) -> String {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: plain queries; the module is not held.
+    unsafe {
+        if address == 0
+            || GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                address as *const u16,
+                &mut module,
+            ) == 0
+        {
+            return format!("{address:#x}");
+        }
+        let mut name = [0u16; 260];
+        let n = GetModuleFileNameW(module, name.as_mut_ptr(), 260) as usize;
+        let path = String::from_utf16_lossy(&name[..n]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+        format!("{file}+{:#x}", address - module as usize)
+    }
 }
 
 /// A picture of frame `frame` is being presented (`Host::present`). Under
@@ -266,9 +393,12 @@ pub(crate) fn presented(frame: u64) {
     };
     let (waited, waits) = (read(|s| &s.waited), read(|s| &s.waits));
     let Some(l) = last.as_mut() else {
-        *last = Some(Last { at: now, waited, waits, frames: 0, said: 0 });
+        let mut cycles = Cycles::default();
+        cycles.find();
+        *last = Some(Last { at: now, waited, waits, frames: 0, said: 0, cycles });
         return;
     };
+    let mut busy = l.cycles.since();
     let ms = now.duration_since(l.at).as_secs_f64() * 1e3;
     l.frames += 1;
     if ms > limit as f64 {
@@ -303,16 +433,35 @@ pub(crate) fn presented(frame: u64) {
                 format!("{thread} \"{}\" {:?} {:.1} ms", name_of(thread), Doing::from(k as u32), ns as f64 / 1e6)
             })
             .collect();
+        busy.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let all: u64 = busy.iter().map(|b| b.0).sum();
+        let ran: Vec<String> = busy
+            .iter()
+            .take(8)
+            .map(|&(c, id, start)| {
+                let name = name_of(id);
+                let who = if name.is_empty() { place_of(start) } else { format!("\"{name}\"") };
+                format!("{id} {who} {:.1} Mc", c as f64 / 1e6)
+            })
+            .collect();
         l.said += 1;
         tracing::warn!(
-            "spike: frame {frame} took {ms:.1} ms (over {limit}; {} of {} frames so far); our threads waited: {}; longest: {}",
+            "spike: frame {frame} took {ms:.1} ms (over {limit}; {} of {} frames so far); our threads waited: {}; longest: {}; \
+             cycles in the frame (millions; ~5 a millisecond): all threads {:.0}, most: {}",
             l.said,
             l.frames,
             if by_kind.is_empty() { "nothing noted".into() } else { by_kind.join(", ") },
             if longest.is_empty() { "none".into() } else { longest.join("; ") },
+            all as f64 / 1e6,
+            ran.join("; "),
         );
     }
-    *l = Last { at: now, waited, waits, frames: l.frames, said: l.said };
+    if l.frames % FIND_EVERY == 0 {
+        l.cycles.find();
+    }
+    l.at = now;
+    l.waited = waited;
+    l.waits = waits;
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since

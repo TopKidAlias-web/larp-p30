@@ -248,6 +248,8 @@ thread_local! {
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+    // Timed per thread for `LARP_SPIKE_MS` (nothing without it).
+    let _noted = crate::stall::spikes_on().then(|| crate::stall::doing(crate::stall::Doing::TitleSleep, at as u64));
     if !crate::cardzones::times() {
         return sleep();
     }
