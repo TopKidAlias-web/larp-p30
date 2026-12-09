@@ -1673,6 +1673,31 @@ pub(crate) static HEAP_SWEEP_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) 
 #[cfg(feature = "diagnostics")]
 const SWEEP_PASSES: usize = 16;
 
+impl Picked {
+    /// The same copy (the same object), range, watch and entry.
+    fn same(&self, other: &Picked) -> bool {
+        let copies = match (&self.copy, &other.copy) {
+            (None, None) => true,
+            (Some((a, f, t)), Some((b, g, u))) => std::sync::Arc::ptr_eq(a, b) && f == g && t == u,
+            _ => false,
+        };
+        copies && self.watch == other.watch && self.entry == other.entry
+    }
+}
+
+/// Heap passes' slots left as they were (`LARP_HEAP_PASS_SAME`), summed.
+pub(crate) static HEAP_PASS_SAME: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_HEAP_PASS_SAME` (on unless `0`/`off`): the heap pass leaves a slot
+/// whose look finds what it had, instead of taking it out of `Picks` and
+/// putting the same back (L21's capture: the pass ~204 ms a second over
+/// 10 s, 5 ms a frame; `BTreeMap` and hash-table removes and inserts of
+/// that take-and-put 18% of it). Same lead: larp PR #4136.
+fn heap_pass_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_HEAP_PASS_SAME", "heap pass: unchanged slots left as they are")
+}
+
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
 struct Picked {
@@ -1891,6 +1916,76 @@ impl WatchIndex {
         found.sort_unstable();
         found.dedup();
         found
+    }
+}
+
+#[cfg(test)]
+mod heap_pass_same_tests {
+    use super::{Picked, Picks};
+
+    fn picked(watch: (u64, u64), entry: Option<u32>) -> Picked {
+        Picked { copy: None, watch, entry }
+    }
+
+    fn state(p: &Picks) -> (Vec<(u32, (u64, u64), Option<u32>)>, Vec<(u32, u32)>, Vec<((u64, u64), Vec<u32>)>, u32) {
+        let mut slots: Vec<_> = p.slots.iter().map(|(&s, k)| (s, k.watch, k.entry)).collect();
+        slots.sort();
+        let mut watch: Vec<_> = p.by_watch.iter().map(|(&w, s)| (w, s.iter().copied().collect())).collect();
+        watch.sort();
+        (slots, p.by_entry.iter().copied().collect(), watch, p.views)
+    }
+
+    #[test]
+    fn leaving_a_same_slot_is_taking_and_putting_it_back() {
+        let mut a = Picks::default();
+        for (slot, w, e) in [(1u32, (0x1000u64, 0x2000u64), Some(5u32)), (2, (0x1000, 0x2000), None), (3, (0x8000, 0x9000), Some(9))] {
+            a.put(slot, picked(w, e));
+        }
+        let before = state(&a);
+        // The old pass: every slot looked at is taken and put back.
+        for slot in [1u32, 2, 3] {
+            let was = a.take(slot).unwrap();
+            a.put(slot, picked(was.watch, was.entry));
+        }
+        assert_eq!(state(&a), before);
+        // `same` is what decides leaving.
+        assert!(picked((1, 2), Some(3)).same(&picked((1, 2), Some(3))));
+        assert!(!picked((1, 2), Some(3)).same(&picked((1, 2), Some(4))));
+        assert!(!picked((1, 2), None).same(&picked((1, 3), None)));
+    }
+
+    #[test]
+    #[ignore = "timing only"]
+    fn leaving_time() {
+        // 4,000 slots over 600 watched ranges, all looked at, none changed.
+        let n = 4000u32;
+        let mut p = Picks::default();
+        for s in 0..n {
+            let w = (u64::from(s % 600) << 16, (u64::from(s % 600) << 16) + 0x8000);
+            p.put(s, picked(w, Some(s / 3)));
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            for s in 0..n {
+                let was = p.take(s).unwrap();
+                p.put(s, picked(was.watch, was.entry));
+            }
+        }
+        let old = t.elapsed().as_secs_f64() * 1e3 / 100.0;
+        let t = std::time::Instant::now();
+        let mut left = 0u32;
+        for _ in 0..100 {
+            for s in 0..n {
+                let now = picked(p.slots[&s].watch, p.slots[&s].entry);
+                if p.slots.get(&s).is_some_and(|w| w.same(&now)) {
+                    left += 1;
+                    continue;
+                }
+            }
+        }
+        let new = t.elapsed().as_secs_f64() * 1e3 / 100.0;
+        assert_eq!(left, n * 100);
+        println!("a pass of {n} unchanged slots: taken and put {old:.3} ms, left {new:.3} ms");
     }
 }
 
@@ -4081,8 +4176,12 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        // `LARP_HEAP_PASS_SAME`: a slot whose look finds what `Picks` has
+        // for it is left as it is (taken out and put back as it was, before).
+        let same_skip = !cfg!(feature = "diagnostics") && heap_pass_same();
+        let mut unchanged = 0u64;
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
+            let _before = if same_skip { None } else { picks.take(index) };
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4165,10 +4264,20 @@ impl State {
                     }
                 }
             }
+            if same_skip {
+                if let (Some(now), Some(was)) = (&now, picks.slots.get(&index))
+                    && was.same(now)
+                {
+                    unchanged += 1;
+                    continue;
+                }
+                let _ = picks.take(index);
+            }
             if let Some(now) = now {
                 picks.put(index, now);
             }
         }
+        HEAP_PASS_SAME.fetch_add(unchanged, Ordering::Relaxed);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks

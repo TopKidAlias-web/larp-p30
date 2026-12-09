@@ -15979,8 +15979,10 @@ impl Meter {
             }
             {
                 let w = crate::draw::WATCH_PASSES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+                let same = crate::draw::HEAP_PASS_SAME.swap(0, Ordering::Relaxed) as f64 / frames;
                 let line = format!(
-                    "the heap pass per frame: {picked:.1} passes, {picked_ms:.2} ms; with changes: {:.0} watched ranges, \
+                    "the heap pass per frame: {picked:.1} passes, {picked_ms:.2} ms, {picked_views:.0} slots looked at, \
+                     {same:.0} of them left as they were (LARP_HEAP_PASS_SAME); with changes: {:.0} watched ranges, \
                      {:.0} joined changes a pass, {} passes by the index, {} over all ranges (LARP_WATCH_INDEX)",
                     w[0] as f64 / (w[2] + w[3]).max(1) as f64,
                     w[1] as f64 / (w[2] + w[3]).max(1) as f64,
