@@ -129,7 +129,7 @@ mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
-mod stall;
+pub mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;

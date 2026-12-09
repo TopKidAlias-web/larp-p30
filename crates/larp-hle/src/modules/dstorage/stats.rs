@@ -47,22 +47,31 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted (nothing kept).
+    /// When a request or status entry was submitted: kept only under
+    /// `LARP_SPIKE_MS`, for the spike lines' storage times.
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    pub(crate) struct Stamp(Option<std::time::Instant>);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp
+            Stamp(larp_gpu::stall::spikes_on().then(std::time::Instant::now))
         }
     }
 
     pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
         f()
     }
-    pub(crate) fn started(_: Stamp) {}
+    pub(crate) fn started(queued: Stamp) {
+        if let Some(at) = queued.0 {
+            larp_gpu::stall::storage(false, at.elapsed().as_micros() as u64);
+        }
+    }
     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
-    pub(crate) fn status_written(_: Stamp) {}
+    pub(crate) fn status_written(submitted: Stamp) {
+        if let Some(at) = submitted.0 {
+            larp_gpu::stall::storage(true, at.elapsed().as_micros() as u64);
+        }
+    }
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
 }

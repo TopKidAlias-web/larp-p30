@@ -1471,8 +1471,31 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
 
+/// A copy's last references to its host resources, released by
+/// `larp-reaper` ([`crate::host::reap_now`]).
+struct LastRefs(#[allow(dead_code)] Vec<ID3D12Resource>);
+// SAFETY: D3D12 resources may be released on any thread.
+unsafe impl Send for LastRefs {}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // The final release of a committed resource destroys its allocation
+        // in the driver and the kernel (`DxgkDestroyAllocation2`: the video
+        // memory manager decommits its backing store), 11 ms once on a
+        // recording thread inside `State::bind` while the title's frame
+        // waited (run L12). A reference of each is handed to `larp-reaper`,
+        // so this thread's releases are not the last; the object lives a
+        // little longer, never shorter. `LARP_SHADOW_REAP=0` releases here.
+        if reap_on() {
+            let mut last = vec![self.buffer.clone()];
+            if let Some(card) = &mut self.card {
+                last.push(card.staging.clone());
+                if let Some(before) = card.before.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                    last.push(before);
+                }
+            }
+            crate::host::reap_now(0, LastRefs(last));
+        }
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -1508,6 +1531,18 @@ impl Drop for Shadow {
             }
         }
     }
+}
+
+/// `LARP_SHADOW_REAP` (on unless `0`/`off`): a copy's host resources get
+/// their last release on `larp-reaper` (`impl Drop for Shadow`).
+fn reap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_SHADOW_REAP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on = !off, "shadow: host resources' last release on larp-reaper (LARP_SHADOW_REAP)");
+        !off
+    })
 }
 
 /// The 64 KiB pieces, cut at multiples of 64 KiB of title memory, that

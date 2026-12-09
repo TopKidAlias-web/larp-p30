@@ -232,8 +232,27 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
 /// `LARP_SPIKE_MS`: a frame that took longer than this many milliseconds
 /// from the present before it is said with where our threads waited in it
 /// ([`presented`]). 0 or unset: off, and nothing is timed.
-pub(crate) fn spikes_on() -> bool {
+pub fn spikes_on() -> bool {
     spike_ms() != 0
+}
+
+/// Under `LARP_SPIKE_MS`, the title's storage requests since the last
+/// present: of status entries written, the count and the longest from the
+/// submission to the write; of requests a worker took, the longest wait for
+/// one (microseconds).
+static STORAGE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// The same over 600 presents, and the frames with a status over 20 ms.
+static WINDOW: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A storage status entry written `us` after its submission (`status`), or
+/// a request taken by a worker `us` after it was queued.
+pub fn storage(status: bool, us: u64) {
+    if status {
+        STORAGE[0].fetch_add(1, Relaxed);
+        STORAGE[1].fetch_max(us, Relaxed);
+    } else {
+        STORAGE[2].fetch_max(us, Relaxed);
+    }
 }
 
 fn spike_ms() -> u64 {
@@ -485,15 +504,40 @@ pub(crate) fn presented(frame: u64) {
             })
             .collect();
         l.said += 1;
+        let storage = [STORAGE[0].load(Relaxed), STORAGE[1].load(Relaxed), STORAGE[2].load(Relaxed)];
         tracing::warn!(
             "spike: frame {frame} took {ms:.1} ms (over {limit}; {} of {} frames so far); our threads waited: {}; longest: {}; \
+             storage: {} statuses written, slowest {:.1} ms from submission, longest wait for a worker {:.1} ms; \
              cycles in the frame (millions; ~5 a millisecond): all threads {:.0}, most: {}",
             l.said,
             l.frames,
             if by_kind.is_empty() { "nothing noted".into() } else { by_kind.join(", ") },
             if longest.is_empty() { "none".into() } else { longest.join("; ") },
+            storage[0],
+            storage[1] as f64 / 1e3,
+            storage[2] as f64 / 1e3,
             all as f64 / 1e6,
             ran.join("; "),
+        );
+    }
+    // The storage times start again with each present; every 600 presents
+    // a line says those of all frames, to set the spike lines against.
+    let st = [STORAGE[0].swap(0, Relaxed), STORAGE[1].swap(0, Relaxed), STORAGE[2].swap(0, Relaxed)];
+    WINDOW[0].fetch_add(st[0], Relaxed);
+    WINDOW[1].fetch_max(st[1], Relaxed);
+    WINDOW[2].fetch_max(st[2], Relaxed);
+    if st[1] > 20_000 {
+        WINDOW[3].fetch_add(1, Relaxed);
+    }
+    if l.frames % 600 == 0 {
+        let w: Vec<u64> = WINDOW.iter().map(|a| a.swap(0, Relaxed)).collect();
+        tracing::info!(
+            "storage over the last 600 frames: {} statuses written, slowest {:.1} ms from submission, longest wait for a worker {:.1} ms, \
+             frames with a status over 20 ms: {}",
+            w[0],
+            w[1] as f64 / 1e3,
+            w[2] as f64 / 1e3,
+            w[3]
         );
     }
     l.at = now;
