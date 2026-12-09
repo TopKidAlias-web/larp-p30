@@ -579,6 +579,7 @@ pub(crate) struct CopyUp {
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
 /// `ID3D12Resource` COM pointers per copy.
+#[derive(Clone, Copy)]
 pub(crate) struct CopyRef<'a> {
     pub(crate) class: CopyClass,
     pub(crate) to: &'a ID3D12Resource,
@@ -621,6 +622,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod heap_scatter;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -1094,6 +1096,13 @@ pub(crate) fn copy_line(frames: f64) {
             shape[3] as f64 / frames,
             shape[4] as f64 / frames,
         );
+    }
+    if let Some(line) = heap_scatter::line(frames) {
+        if crate::cardzones::times() || crate::stall::spikes_on() {
+            tracing::info!("{line}");
+        } else {
+            tracing::debug!("{line}");
+        }
     }
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
@@ -9141,14 +9150,38 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        if crate::stall::spikes_on() {
+            heap_shape(copies);
+        }
+        // `LARP_HEAP_SCATTER`: the fed heap's copies as one compute scatter
+        // behind the send's other copies (`heap_scatter`), else all on the
+        // copy queue as before.
+        if heap_scatter::takes(self, copies) {
+            let (heap, rest): (Vec<&CopyRef<'_>>, Vec<&CopyRef<'_>>) =
+                copies.iter().partition(|c| matches!(c.class, CopyClass::Heap));
+            let rest: Vec<CopyRef<'_>> = rest.into_iter().copied().collect();
+            self.copy_send_runs(number, &rest);
+            if !heap_scatter::send(self, number, &heap) {
+                let heap: Vec<CopyRef<'_>> = heap.into_iter().copied().collect();
+                self.copy_send_runs(number, &heap);
+            }
+            return;
+        }
+        self.copy_send_runs(number, copies);
+    }
+
+    /// [`Host::copy_send_refs`]'s copies on the copy queue: behind every
+    /// scatter of the fed heap sent so far (`heap_scatter`).
+    fn copy_send_runs(&self, number: u64, copies: &[CopyRef<'_>]) {
+        if copies.is_empty() {
+            return;
+        }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        if crate::stall::spikes_on() {
-            heap_shape(copies);
-        }
+        heap_scatter::copy_queue_behind(self);
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         let count = runs.len();
         if count == 0 {
@@ -9269,6 +9302,7 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        heap_scatter::behind(self, queue);
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());

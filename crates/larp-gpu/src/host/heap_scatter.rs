@@ -1,0 +1,891 @@
+//! The fed graphics heap's copies as one compute scatter (`LARP_HEAP_SCATTER`,
+//! on unless `0`/`off`).
+//!
+//! L17/L18: every frame in the world sends 13,000-24,000 pieces of the fed
+//! heap (`crate::heapfeed`) as as many `CopyBufferRegion`s on the copy
+//! queue, recorded on the title's render thread (19-34% of its samples).
+//! The pieces are scattered over the heap (heap adjacency alone joins ~6%)
+//! and ~4,000 of them a frame overlap an earlier piece of the same send.
+//! Joining across gaps is not safe: shaders write the heap's card buffer.
+//!
+//! So: the send's pieces, in the order given (their bytes' order, as the
+//! copy queue ran them), are made disjoint on the CPU, a later piece's
+//! bytes winning ([`trim`]); the disjoint parts go into upload memory as a
+//! list of jobs ([`jobs`]) and one compute list copies every byte of them
+//! (one dispatch per upload buffer the bytes are in). Each byte of the heap
+//! ends with what the last copy of it would have left: the same bytes as
+//! the copies, in fewer calls.
+//!
+//! Ordering, the same as the copy queue's:
+//! - the scatter queue (a compute queue of its own) runs a send's list only
+//!   behind everything the copy queue was sent before it (it waits for the
+//!   copy queue's fence, signalled behind this send's other copies), and
+//!   the copy queue runs nothing sent after a scatter before it
+//!   ([`copy_queue_behind`]): one timeline, as when the heap's copies were
+//!   on the copy queue, last in their send;
+//! - each scatter list is one `ExecuteCommandLists` with a fence signal of
+//!   its own: a later send's writes land after an earlier one's, as the
+//!   copy queue's lists did;
+//! - every host submission from this one on goes behind it
+//!   ([`behind`], called where [`super::Host::behind_copies`] puts the queue
+//!   behind the copy queue): no shader of the title reads the bytes before
+//!   they land, and submission `number` finishes only after its scatter.
+//! - like the copy queue, nothing orders the scatter behind the title's
+//!   earlier GPU work: the title's own rule for its CPU writes (what lists
+//!   still to run depend on, it does not rewrite) holds as it did.
+//!
+//! The upload memory read (the heap's staging arenas, buffers of their own)
+//! is the caller's to keep until `number` has finished, as for the copy
+//! queue; the job lists are this module's ([`JOB_STAGING`], [`LISTS`]).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::{Interface, s};
+
+use super::{CopyClass, CopyRef, Host, Spans};
+
+/// Whether the fed heap's copies go as a scatter (default on).
+pub(super) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_HEAP_SCATTER", "fed heap copies as one compute scatter")
+}
+
+/// A piece's bytes that no later piece of its send writes: `len` bytes at
+/// `dst` of the heap's card buffer from `src` of source `source`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Part {
+    pub(super) source: usize,
+    pub(super) dst: u64,
+    pub(super) src: u64,
+    pub(super) len: u64,
+}
+
+/// `pieces` (source, dst, src, len), in the order they were taken, as
+/// disjoint parts: of each piece, the bytes no later piece writes. Returns
+/// them (in no particular order) and the bytes left out.
+pub(super) fn trim(pieces: &[(usize, u64, u64, u64)]) -> (Vec<Part>, u64) {
+    let mut covered = Spans::default();
+    let mut scratch = Vec::new();
+    let mut parts = Vec::with_capacity(pieces.len());
+    let mut trimmed = 0u64;
+    for &(source, dst, src, len) in pieces.iter().rev() {
+        if len == 0 {
+            continue;
+        }
+        let end = dst + len;
+        let mut cur = dst;
+        if let Some((_, &e)) = covered.0.range(..=dst).next_back()
+            && e > cur
+        {
+            cur = e.min(end);
+        }
+        let mut kept = 0u64;
+        for (&a, &b) in covered.0.range(cur..end) {
+            if a > cur {
+                parts.push(Part { source, dst: cur, src: src + (cur - dst), len: a - cur });
+                kept += a - cur;
+            }
+            cur = cur.max(b);
+            if cur >= end {
+                break;
+            }
+        }
+        if cur < end {
+            parts.push(Part { source, dst: cur, src: src + (cur - dst), len: end - cur });
+            kept += end - cur;
+        }
+        trimmed += len - kept;
+        covered.add(dst, end, &mut scratch);
+    }
+    (parts, trimmed)
+}
+
+/// A job's bytes at most: a group of 64 threads copies one job.
+const JOB: u64 = 4096;
+/// Groups in x of one dispatch at most (the rest go in y).
+const GROUPS_X: u32 = 65_535;
+
+/// One dispatch's jobs: those of source `source`, `count` of them from job
+/// `first`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Batch {
+    pub(super) source: usize,
+    pub(super) first: u32,
+    pub(super) count: u32,
+}
+
+/// `parts` as jobs of three words (dst, src, len), each at most [`JOB`]
+/// bytes and none crossing a multiple of [`JOB`] in the heap, grouped by
+/// source. `None` where an offset does not fit 32 bits.
+pub(super) fn jobs(parts: &mut [Part]) -> Option<(Vec<u32>, Vec<Batch>)> {
+    parts.sort_unstable_by_key(|p| (p.source, p.dst));
+    let mut words = Vec::with_capacity(parts.len() * 3 + parts.len() / 2);
+    let mut batches: Vec<Batch> = Vec::new();
+    for p in parts.iter() {
+        if p.dst + p.len >= u64::from(u32::MAX) || p.src + p.len >= u64::from(u32::MAX) {
+            return None;
+        }
+        let mut at = p.dst;
+        let end = p.dst + p.len;
+        while at < end {
+            let next = ((at / JOB) + 1) * JOB;
+            let to = next.min(end);
+            words.extend([at as u32, (p.src + (at - p.dst)) as u32, (to - at) as u32]);
+            let index = (words.len() / 3 - 1) as u32;
+            match batches.last_mut() {
+                Some(b) if b.source == p.source => b.count += 1,
+                _ => batches.push(Batch { source: p.source, first: index, count: 1 }),
+            }
+            at = to;
+        }
+    }
+    Some((words, batches))
+}
+
+// Structured word buffers through root descriptors, as `crate::indirect`'s
+// clamp: no `ByteAddressBuffer` methods or embedded root signature.
+const SOURCE: &str = r#"
+cbuffer Batch : register(b0) {
+    uint first;
+    uint count;
+};
+StructuredBuffer<uint> jobs : register(t0);
+StructuredBuffer<uint> src : register(t1);
+RWStructuredBuffer<uint> dst : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {
+    uint j = g.y * 65535u + g.x;
+    if (j >= count) {
+        return;
+    }
+    uint at = (first + j) * 3u;
+    uint d = jobs[at];
+    uint s = jobs[at + 1u];
+    uint n = jobs[at + 2u];
+    uint end = d + n;
+    uint w1 = (end + 3u) >> 2;
+    for (uint w = (d >> 2) + t; w < w1; w += 64u) {
+        uint b0 = max(w * 4u, d);
+        uint b1 = min(w * 4u + 4u, end);
+        if (b0 == w * 4u && b1 == w * 4u + 4u) {
+            // A whole word: no other job writes it.
+            uint sa = b0 - d + s;
+            uint sh = (sa & 3u) * 8u;
+            uint v = src[sa >> 2];
+            if (sh != 0u) {
+                // The four bytes cross into the next word, inside the piece.
+                v = (v >> sh) | (src[(sa >> 2) + 1u] << (32u - sh));
+            }
+            dst[w] = v;
+        } else {
+            // Part of a word: its other bytes may be another job's.
+            uint mask = 0u;
+            uint v = 0u;
+            for (uint b = b0; b < b1; b++) {
+                uint k = (b & 3u) * 8u;
+                uint a = b - d + s;
+                mask |= 0xffu << k;
+                v |= ((src[a >> 2] >> ((a & 3u) * 8u)) & 0xffu) << k;
+            }
+            uint was;
+            InterlockedAnd(dst[w], ~mask, was);
+            InterlockedOr(dst[w], v, was);
+        }
+    }
+}
+"#;
+
+struct Scatter {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Scatter {}
+// SAFETY: as above.
+unsafe impl Sync for Scatter {}
+
+static SCATTER: OnceLock<Option<Scatter>> = OnceLock::new();
+
+fn scatter(host: &Host) -> Option<&'static Scatter> {
+    SCATTER
+        .get_or_init(|| match make(&host.device) {
+            Ok(s) => {
+                tracing::info!("fed heap scatter: made");
+                Some(s)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "fed heap scatter: not made, its copies stay on the copy queue");
+                None
+            }
+        })
+        .as_ref()
+}
+
+fn compile() -> windows::core::Result<ID3DBlob> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; out pointers ours.
+    let compiled = unsafe {
+        D3DCompile(
+            SOURCE.as_ptr().cast(),
+            SOURCE.len(),
+            s!("heap_scatter"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = compiled {
+        if let Some(errors) = errors {
+            // SAFETY: the blob's own bytes.
+            let text = unsafe {
+                std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize())
+            };
+            tracing::warn!("fed heap scatter: its shader did not compile: {}", String::from_utf8_lossy(text));
+        }
+        return Err(e);
+    }
+    code.ok_or_else(windows::core::Error::empty)
+}
+
+/// Constants b0 (two words: first job, jobs), SRVs t0 (jobs) and t1
+/// (source), UAV u0 (the heap's card buffer).
+const ROOT_CONSTANTS: u32 = 0;
+const ROOT_JOBS: u32 = 1;
+const ROOT_SOURCE: u32 = 2;
+const ROOT_DST: u32 = 3;
+
+fn pipeline(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let code = compile()?;
+    let root = super::root_signature_from_params(
+        device,
+        &[
+            super::root_param_constants(0, 2),
+            super::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            super::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            super::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    )?;
+    // SAFETY: the blob's own bytes; the root signature lives through the call.
+    let pso = unsafe {
+        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+            ..Default::default()
+        })?
+    };
+    Ok((root, pso))
+}
+
+fn make(device: &ID3D12Device) -> windows::core::Result<Scatter> {
+    let (root, pso) = pipeline(device)?;
+    // SAFETY: plain object creation.
+    let (queue, fence) = unsafe {
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            ..Default::default()
+        })?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        (queue, fence)
+    };
+    super::name(&queue, || "larp fed heap scatter queue".into());
+    super::name(&fence, || "larp fed heap scatter fence".into());
+    Ok(Scatter { queue, fence, root, pso })
+}
+
+/// The scatter fence's value signalled behind the last scatter list.
+static SENT: AtomicU64 = AtomicU64::new(0);
+/// The copy queue's fence value the scatter queue was last told to wait for.
+static WAITED_COPY: AtomicU64 = AtomicU64::new(0);
+/// The scatter fence's value the copy queue was last told to wait for.
+static COPY_WAITED: AtomicU64 = AtomicU64::new(0);
+/// The scatter fence's value each host queue was last told to wait for.
+static WAITED: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+
+/// Since the last frame line: sends, pieces in, parts out, bytes written,
+/// bytes left out (a later piece wrote them), jobs, dispatches, sends left
+/// on the copy queue (no scatter made, or an offset past 32 bits).
+pub(super) static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+const SENDS: usize = 0;
+const PIECES: usize = 1;
+const PARTS: usize = 2;
+const BYTES: usize = 3;
+const TRIMMED: usize = 4;
+const JOBS: usize = 5;
+const DISPATCHES: usize = 6;
+pub(super) const FALLBACKS: usize = 7;
+
+/// The job lists' upload memory: cut and written under its lock by the
+/// submitting thread; an arena is used again once the submissions that
+/// took it have finished.
+static JOB_STAGING: Mutex<crate::staging::Staging> =
+    Mutex::new(crate::staging::Staging::new("upload memory of the fed heap scatter's jobs", |_, _| {}));
+
+/// The scatter queue's lists, each with the submission it went ahead of,
+/// its allocator's lease and a job list that was a buffer of its own: used
+/// again, the rest dropped, once that submission has finished.
+type ScatterList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList, Option<ID3D12Resource>);
+static LISTS: Mutex<Vec<ScatterList>> = Mutex::new(Vec::new());
+
+fn list(host: &Host) -> Option<(crate::allocators::Lease, ID3D12GraphicsCommandList)> {
+    let finished = super::finished();
+    let mut dropped = Vec::new();
+    let kept = {
+        let mut pool = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, lease, _, own) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
+            dropped.push((lease.take(), own.take()));
+        }
+        pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+    };
+    drop(dropped);
+    let list = match kept {
+        Some(list) => list,
+        None => host.closed_list(crate::allocators::COMPUTE)?,
+    };
+    match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COMPUTE, &list)) {
+        Ok(lease) => Some((lease, list)),
+        Err(e) => {
+            tracing::warn!(error = %e, "fed heap scatter: no list");
+            None
+        }
+    }
+}
+
+/// The heap copies of `copies` (class `Heap`) can go as a scatter: on,
+/// made, and all to one buffer. Counted where not.
+pub(super) fn takes(host: &Host, copies: &[CopyRef<'_>]) -> bool {
+    if !on() {
+        return false;
+    }
+    let mut to = None;
+    for c in copies.iter().filter(|c| matches!(c.class, CopyClass::Heap)) {
+        match to {
+            None => to = Some(c.to.as_raw()),
+            Some(t) if t != c.to.as_raw() => {
+                COUNTS[FALLBACKS].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            Some(_) => {}
+        }
+    }
+    if to.is_none() {
+        return false;
+    }
+    if scatter(host).is_none() {
+        COUNTS[FALLBACKS].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Ahead of submission `number`'s lists, under the submission lock and
+/// after the send's other copies went to the copy queue: the heap's copies
+/// `heap` (all of class `Heap`, to one buffer, in the order taken) as one
+/// scatter list. `false`, with nothing sent, where an offset does not fit
+/// the jobs' words: the caller sends them on the copy queue.
+pub(super) fn send(host: &Host, number: u64, heap: &[&CopyRef<'_>]) -> bool {
+    let _zone = larp_tracy::zone!("heap_scatter");
+    let Some(sc) = scatter(host) else { return false };
+    let Some(first) = heap.first() else { return true };
+    let dst = first.to;
+    let pieces: Vec<(usize, u64, u64, u64)> = heap.iter().enumerate().map(|(i, c)| (i, c.at, c.offset, c.len)).collect();
+    let (mut parts, trimmed) = trim(&pieces);
+    // Key parts by their source buffer, not by piece, so one dispatch
+    // takes every part of an arena.
+    let mut sources: Vec<&ID3D12Resource> = Vec::new();
+    for p in &mut parts {
+        let from = heap[p.source].from;
+        p.source = match sources.iter().position(|s| s.as_raw() == from.as_raw()) {
+            Some(k) => k,
+            None => {
+                sources.push(from);
+                sources.len() - 1
+            }
+        };
+    }
+    let Some((words, batches)) = jobs(&mut parts) else {
+        COUNTS[FALLBACKS].fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let bytes: u64 = parts.iter().map(|p| p.len).sum();
+    COUNTS[SENDS].fetch_add(1, Ordering::Relaxed);
+    COUNTS[PIECES].fetch_add(heap.len() as u64, Ordering::Relaxed);
+    COUNTS[PARTS].fetch_add(parts.len() as u64, Ordering::Relaxed);
+    COUNTS[BYTES].fetch_add(bytes, Ordering::Relaxed);
+    COUNTS[TRIMMED].fetch_add(trimmed, Ordering::Relaxed);
+    if batches.is_empty() {
+        return true;
+    }
+    // The job list in upload memory, taken by `number`.
+    let len = (words.len() * 4) as u64;
+    let piece = {
+        let mut made = None;
+        loop {
+            let cut = JOB_STAGING.lock().unwrap_or_else(|e| e.into_inner()).cut_from(len, &mut made);
+            match cut {
+                Ok(piece) => break piece,
+                Err(want) => match want.make() {
+                    Some(m) => made = Some(m),
+                    None => super::fail(format_args!("no upload memory for the fed heap scatter's jobs")),
+                },
+            }
+        }
+    };
+    // SAFETY: the piece's mapping holds `len` bytes, written only here.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), piece.data, len as usize) };
+    JOB_STAGING.lock().unwrap_or_else(|e| e.into_inner()).taken(piece.arena, number);
+    let own = piece.arena.is_none().then(|| piece.buffer.clone());
+
+    // Behind everything the copy queue was sent so far.
+    host.signal_copies();
+    let copied = host.copy_sent.load(Ordering::Acquire);
+    if copied > WAITED_COPY.load(Ordering::Relaxed) {
+        WAITED_COPY.store(copied, Ordering::Relaxed);
+        // SAFETY: a plain query; our queue and the copy queue's fence, at a
+        // value whose signal is on the copy queue.
+        if unsafe { host.copy_fence.GetCompletedValue() } < copied
+            && let Err(e) = unsafe { sc.queue.Wait(&host.copy_fence, copied) }
+        {
+            super::fail(format_args!("the scatter queue could not be told to wait for the copy queue ({e})"));
+        }
+    }
+
+    let Some((lease, list)) = list(host) else {
+        super::fail(format_args!("no list for the fed heap scatter"));
+    };
+    let value = SENT.load(Ordering::Relaxed) + 1;
+    // SAFETY: `list` is open on this thread's compute allocator; the job
+    // list, the sources and the heap's card buffer stay alive until
+    // `number` has finished, which runs behind this list ([`behind`]).
+    let sent = unsafe {
+        crate::submitzones::host(|| -> windows::core::Result<()> {
+            record(
+                &list,
+                (&sc.root, &sc.pso),
+                piece.buffer.GetGPUVirtualAddress() + piece.offset,
+                dst.GetGPUVirtualAddress(),
+                &batches,
+                |k| sources[k].GetGPUVirtualAddress(),
+            );
+            list.Close()?;
+            sc.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            sc.queue.Signal(&sc.fence, value)?;
+            Ok(())
+        })
+    };
+    if let Err(e) = sent {
+        super::fail(format_args!("the fed heap scatter could not be sent ({e})"));
+    }
+    SENT.store(value, Ordering::Release);
+    lease.closed();
+    LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, own));
+    COUNTS[JOBS].fetch_add((words.len() / 3) as u64, Ordering::Relaxed);
+    COUNTS[DISPATCHES].fetch_add(batches.len() as u64, Ordering::Relaxed);
+    true
+}
+
+/// Records the scatter of `batches` into the open `list`: the jobs at
+/// `jobs`, the heap's card buffer at `dst`, batch `b`'s bytes in the buffer
+/// at `source(b.source)`. The parts are disjoint: no barrier between the
+/// dispatches.
+///
+/// # Safety
+/// `list` is an open compute or direct list; the addresses are of live
+/// buffers (the jobs and sources readable, `dst` a UAV buffer) holding
+/// every byte the jobs name.
+unsafe fn record(
+    list: &ID3D12GraphicsCommandList,
+    (root, pso): (&ID3D12RootSignature, &ID3D12PipelineState),
+    jobs: u64,
+    dst: u64,
+    batches: &[Batch],
+    source: impl Fn(usize) -> u64,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        list.SetComputeRootSignature(root);
+        list.SetPipelineState(pso);
+        list.SetComputeRootShaderResourceView(ROOT_JOBS, jobs);
+        list.SetComputeRootUnorderedAccessView(ROOT_DST, dst);
+        for b in batches {
+            list.SetComputeRootShaderResourceView(ROOT_SOURCE, source(b.source));
+            list.SetComputeRoot32BitConstants(ROOT_CONSTANTS, 2, [b.first, b.count].as_ptr().cast(), 0);
+            list.Dispatch(b.count.min(GROUPS_X), b.count.div_ceil(GROUPS_X), 1);
+        }
+    }
+}
+
+/// Host queue `queue` runs nothing sent to it from here on before every
+/// scatter sent so far. Called where the queue goes behind the copy queue
+/// (`Host::behind_copies`), under the submission lock.
+pub(super) fn behind(host: &Host, queue: usize) {
+    let value = SENT.load(Ordering::Acquire);
+    if value == 0 {
+        return;
+    }
+    let Some(sc) = SCATTER.get().and_then(Option::as_ref) else { return };
+    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    if value <= waited[queue] {
+        return;
+    }
+    waited[queue] = value;
+    // SAFETY: a plain query.
+    if unsafe { sc.fence.GetCompletedValue() } >= value {
+        return;
+    }
+    // SAFETY: our queue and the scatter fence, at a value signalled on the
+    // scatter queue.
+    if let Err(e) = unsafe { host.queues[queue].Wait(&sc.fence, value) } {
+        super::fail(format_args!("a host queue could not be told to wait for the fed heap scatter ({e})"));
+    }
+}
+
+/// The copy queue runs nothing sent to it from here on before every
+/// scatter sent so far. Called before lists go to the copy queue.
+pub(super) fn copy_queue_behind(host: &Host) {
+    let value = SENT.load(Ordering::Acquire);
+    if value <= COPY_WAITED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(sc) = SCATTER.get().and_then(Option::as_ref) else { return };
+    COPY_WAITED.store(value, Ordering::Relaxed);
+    // SAFETY: a plain query.
+    if unsafe { sc.fence.GetCompletedValue() } >= value {
+        return;
+    }
+    // SAFETY: the copy queue and the scatter fence, at a value signalled on
+    // the scatter queue.
+    if let Err(e) = unsafe { host.copy_queue.Wait(&sc.fence, value) } {
+        super::fail(format_args!("the copy queue could not be told to wait for the fed heap scatter ({e})"));
+    }
+}
+
+/// The frame line's part: per frame, what the scatter did.
+pub(super) fn line(frames: f64) -> Option<String> {
+    let c: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    if c.iter().all(|&v| v == 0) {
+        return None;
+    }
+    let n = |v: u64| v as f64 / frames;
+    Some(format!(
+        "the fed heap scatter per frame: {:.1} sends, {:.0} pieces in, {:.0} parts out ({:.2} MB, {:.2} MB left out \
+         as later pieces wrote it), {:.0} jobs, {:.1} dispatches; {:.1} sends left on the copy queue",
+        n(c[SENDS]),
+        n(c[PIECES]),
+        n(c[PARTS]),
+        c[BYTES] as f64 / 1e6 / frames,
+        c[TRIMMED] as f64 / 1e6 / frames,
+        n(c[JOBS]),
+        n(c[DISPATCHES]),
+        n(c[FALLBACKS]),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small deterministic generator (no crate for it here).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// The heap as the copies leave it, one after the other.
+    fn sequential(heap: usize, sources: &[Vec<u8>], pieces: &[(usize, u64, u64, u64)]) -> Vec<u8> {
+        let mut out = vec![0xEEu8; heap];
+        for &(s, d, o, l) in pieces {
+            for k in 0..l {
+                out[(d + k) as usize] = sources[s][(o + k) as usize];
+            }
+        }
+        out
+    }
+
+    /// The heap as the parts leave it, in any order, each byte once.
+    fn by_parts(heap: usize, sources: &[Vec<u8>], parts: &[Part]) -> Vec<u8> {
+        let mut out = vec![0xEEu8; heap];
+        let mut written = vec![false; heap];
+        for p in parts {
+            for k in 0..p.len {
+                let at = (p.dst + k) as usize;
+                assert!(!written[at], "byte {at} written twice");
+                written[at] = true;
+                out[at] = sources[p.source][(p.src + k) as usize];
+            }
+        }
+        out
+    }
+
+    /// What the shader does with the jobs, word by word (whole words
+    /// stored, part words masked), each job's words in any order.
+    fn by_jobs(heap: usize, sources: &[Vec<u8>], words: &[u32], batches: &[Batch]) -> Vec<u8> {
+        let mut dst: Vec<u32> = vec![0xEEEE_EEEE; heap.div_ceil(4)];
+        let mut stored = vec![false; dst.len()];
+        let word = |s: &Vec<u8>, i: usize| -> u32 {
+            let b = |k: usize| u32::from(*s.get(4 * i + k).unwrap_or(&0));
+            b(0) | b(1) << 8 | b(2) << 16 | b(3) << 24
+        };
+        for b in batches {
+            let src = &sources[b.source];
+            for j in b.first..b.first + b.count {
+                let (d, s, n) = (words[3 * j as usize], words[3 * j as usize + 1], words[3 * j as usize + 2]);
+                assert!(n > 0 && u64::from(n) <= JOB);
+                assert_eq!(u64::from(d) / JOB, (u64::from(d) + u64::from(n) - 1) / JOB, "a job crosses a multiple of JOB");
+                let end = d + n;
+                for w in (d >> 2)..end.div_ceil(4) {
+                    let b0 = (w * 4).max(d);
+                    let b1 = (w * 4 + 4).min(end);
+                    if b0 == w * 4 && b1 == w * 4 + 4 {
+                        assert!(!stored[w as usize], "whole word {w} stored twice");
+                        stored[w as usize] = true;
+                        let sa = b0 - d + s;
+                        let sh = (sa & 3) * 8;
+                        let mut v = word(src, (sa >> 2) as usize);
+                        if sh != 0 {
+                            // Reads only inside the source (the next word
+                            // holds a byte of the piece).
+                            assert!(((sa >> 2) + 1) as usize * 4 < src.len());
+                            v = (v >> sh) | (word(src, ((sa >> 2) + 1) as usize) << (32 - sh));
+                        }
+                        dst[w as usize] = v;
+                    } else {
+                        let (mut mask, mut v) = (0u32, 0u32);
+                        for b in b0..b1 {
+                            let k = (b & 3) * 8;
+                            let a = b - d + s;
+                            mask |= 0xff << k;
+                            v |= ((word(src, (a >> 2) as usize) >> ((a & 3) * 8)) & 0xff) << k;
+                        }
+                        dst[w as usize] = (dst[w as usize] & !mask) | (v & mask);
+                    }
+                }
+            }
+        }
+        dst.iter().flat_map(|w| w.to_le_bytes()).take(heap).collect()
+    }
+
+    fn check(heap: usize, sources: &[Vec<u8>], pieces: &[(usize, u64, u64, u64)]) {
+        let want = sequential(heap, sources, pieces);
+        let (mut parts, trimmed) = trim(pieces);
+        let total: u64 = pieces.iter().map(|p| p.3).sum();
+        let kept: u64 = parts.iter().map(|p| p.len).sum();
+        assert_eq!(kept + trimmed, total);
+        // Bytes no piece writes stay as they were in both.
+        assert_eq!(by_parts(heap, sources, &parts), want, "parts differ from the copies in order: {pieces:?}");
+        let (words, batches) = jobs(&mut parts).expect("offsets fit");
+        assert_eq!(by_jobs(heap, sources, &words, &batches), want, "jobs differ from the copies in order");
+    }
+
+    #[test]
+    fn trim_keeps_the_later_piece_of_each_byte() {
+        let sources: Vec<Vec<u8>> = (0..3u8).map(|s| (0..200u32).map(|i| (i as u8).wrapping_mul(7) ^ (s * 85)).collect()).collect();
+        // Identical, nested, partial (both sides), touching, zero-length.
+        check(64, &sources, &[(0, 4, 0, 16), (1, 4, 50, 16)]);
+        check(64, &sources, &[(0, 0, 0, 40), (1, 10, 3, 5)]);
+        check(64, &sources, &[(1, 10, 3, 5), (0, 0, 0, 40)]);
+        check(64, &sources, &[(0, 0, 1, 20), (1, 13, 9, 20)]);
+        check(64, &sources, &[(0, 13, 1, 20), (1, 0, 9, 20)]);
+        check(64, &sources, &[(0, 0, 1, 10), (1, 10, 9, 10), (2, 20, 0, 0)]);
+        check(64, &sources, &[(2, 7, 0, 0), (0, 0, 0, 64), (2, 3, 0, 0)]);
+        check(64, &sources, &[(0, 5, 3, 30), (1, 9, 0, 3), (2, 20, 7, 4), (0, 1, 100, 50)]);
+    }
+
+    #[test]
+    fn trim_and_jobs_match_the_copies_in_order_at_random() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..3000 {
+            let heap = 64 + rng.below(if round % 10 == 0 { 20_000 } else { 600 }) as usize;
+            let nsrc = 1 + rng.below(4) as usize;
+            let sources: Vec<Vec<u8>> = (0..nsrc)
+                .map(|_| {
+                    let len = heap + 64 + rng.below(64) as usize;
+                    (0..len).map(|_| rng.next() as u8).collect()
+                })
+                .collect();
+            let n = rng.below(40) as usize;
+            let mut pieces = Vec::with_capacity(n);
+            for _ in 0..n {
+                let s = rng.below(nsrc as u64) as usize;
+                let len = match rng.below(6) {
+                    0 => 0,
+                    1 => 1 + rng.below(4),
+                    _ => rng.below((heap as u64 / 2).max(1)),
+                };
+                let dst = rng.below(heap as u64 - len + 1);
+                let src = rng.below(sources[s].len() as u64 - len + 1);
+                pieces.push((s, dst, src, len));
+                // Sometimes the same span again, or one inside it.
+                if rng.below(5) == 0 && len > 0 {
+                    let inner = rng.below(len + 1);
+                    let skip = rng.below(len - inner + 1);
+                    let s2 = rng.below(nsrc as u64) as usize;
+                    let src2 = rng.below(sources[s2].len() as u64 - inner + 1);
+                    pieces.push((s2, dst + skip, src2, inner));
+                }
+            }
+            check(heap, &sources, &pieces);
+        }
+    }
+
+    #[test]
+    fn jobs_split_at_multiples_of_job_and_group_by_source() {
+        let mut parts = vec![
+            Part { source: 1, dst: 100, src: 3, len: 2 * JOB },
+            Part { source: 0, dst: JOB - 1, src: 0, len: 2 },
+            Part { source: 1, dst: 9 * JOB, src: 0, len: JOB },
+        ];
+        let (words, batches) = jobs(&mut parts).unwrap();
+        assert_eq!(batches, vec![Batch { source: 0, first: 0, count: 2 }, Batch { source: 1, first: 2, count: 4 }]);
+        assert_eq!(&words[..6], &[(JOB - 1) as u32, 0, 1, JOB as u32, 1, 1]);
+        assert!(jobs(&mut [Part { source: 0, dst: u64::from(u32::MAX) - 1, src: 0, len: 4 }]).is_none());
+    }
+
+    #[test]
+    fn scatter_shader_compiles() {
+        compile().expect("the scatter shader compiles");
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn scatter_matches_the_copies_in_order_on_hardware() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.unwrap();
+        let (root, pso) = pipeline(&device).expect("scatter pipeline");
+        // A mapped buffer the card reads and writes.
+        let shared = |bytes: u64| -> (ID3D12Resource, *mut u8) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                    .expect("CreateCommittedResource");
+                let b = buf.unwrap();
+                b.Map(0, None, Some(&mut ptr)).expect("Map");
+                (b, ptr.cast())
+            }
+        };
+        // SAFETY: plain queue, list and fence use, waited for before reading.
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })
+        }
+        .unwrap();
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let alloc: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE) }.unwrap();
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        for round in 1..=40u64 {
+            const HEAP: usize = 1 << 20;
+            let nsrc = 1 + rng.below(3) as usize;
+            let src_len = HEAP + 4096;
+            let sources: Vec<(ID3D12Resource, Vec<u8>)> = (0..nsrc)
+                .map(|_| {
+                    let (b, p) = shared(src_len as u64);
+                    let bytes: Vec<u8> = (0..src_len).map(|_| rng.next() as u8).collect();
+                    // SAFETY: inside the mapping.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, src_len) };
+                    (b, bytes)
+                })
+                .collect();
+            let model: Vec<Vec<u8>> = sources.iter().map(|(_, v)| v.clone()).collect();
+            let mut pieces = Vec::new();
+            for _ in 0..(1 + rng.below(3000)) {
+                let s = rng.below(nsrc as u64) as usize;
+                let len = match rng.below(8) {
+                    0 => 0,
+                    1..=3 => 1 + rng.below(16),
+                    4 | 5 => rng.below(1024),
+                    _ => rng.below(20_000),
+                };
+                let dst = rng.below(HEAP as u64 - len + 1);
+                let src = rng.below(src_len as u64 - len + 1);
+                pieces.push((s, dst, src, len));
+            }
+            let (dst_buf, dst_p) = shared(HEAP as u64);
+            let before: Vec<u8> = (0..HEAP).map(|_| rng.next() as u8).collect();
+            // SAFETY: inside the mapping.
+            unsafe { std::ptr::copy_nonoverlapping(before.as_ptr(), dst_p, HEAP) };
+            let mut want = before.clone();
+            for &(s, d, o, l) in &pieces {
+                want[d as usize..(d + l) as usize].copy_from_slice(&model[s][o as usize..(o + l) as usize]);
+            }
+            let (mut parts, _) = trim(&pieces);
+            let (words, batches) = jobs(&mut parts).unwrap();
+            let (jobs_buf, jobs_p) = shared((words.len() * 4).max(16) as u64);
+            // SAFETY: inside the mapping.
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), jobs_p, words.len() * 4) };
+            // SAFETY: as above; the buffers live until the fence is reached.
+            unsafe {
+                alloc.Reset().unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None).unwrap();
+                record(
+                    &list,
+                    (&root, &pso),
+                    jobs_buf.GetGPUVirtualAddress(),
+                    dst_buf.GetGPUVirtualAddress(),
+                    &batches,
+                    |k| sources[k].0.GetGPUVirtualAddress(),
+                );
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, round).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                fence.SetEventOnCompletion(round, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                assert_eq!(device.GetDeviceRemovedReason(), Ok(()));
+                let got = std::slice::from_raw_parts(dst_p, HEAP);
+                if let Some(at) = (0..HEAP).find(|&i| got[i] != want[i]) {
+                    panic!("round {round}: byte {at} is {:#x}, the copies leave {:#x}", got[at], want[at]);
+                }
+            }
+        }
+    }
+}
