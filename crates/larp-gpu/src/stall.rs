@@ -255,20 +255,70 @@ struct Last {
     waits: Vec<[u64; KINDS]>,
     frames: u64,
     said: u64,
-    /// Every thread of the process: its handle, where it started, and its
-    /// cycles at the last present ([`Cycles`]).
-    cycles: Cycles,
 }
 
 /// The process's threads and the processor cycles each had used at the last
-/// present (`QueryThreadCycleTime`), found again every [`FIND_EVERY`]
-/// presents.
+/// present (`QueryThreadCycleTime`). The threads are found by a thread of
+/// its own every [`FIND_EVERY`] ([`finder`]): a snapshot of the system's
+/// threads took tens of milliseconds, and taken on the present's thread it
+/// made a long frame of its own every 120 presents (runs L8 to L12).
 #[derive(Default)]
 struct Cycles {
     threads: std::collections::HashMap<u32, (usize, usize, u64)>,
 }
 
-const FIND_EVERY: u64 = 120;
+const FIND_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The threads found, shared with the finder; read at a present only when
+/// the finder does not hold it (its hold is the merge, not the snapshot).
+static FOUND: std::sync::Mutex<Option<Cycles>> = std::sync::Mutex::new(None);
+
+/// Starts the finder once.
+fn finder() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some(Cycles::default());
+        let _ = std::thread::Builder::new().name("larp-spike-finder".into()).spawn(|| loop {
+            let alive = snapshot();
+            {
+                let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(c) = found.as_mut() {
+                    c.merge(&alive);
+                }
+            }
+            std::thread::sleep(FIND_EVERY);
+        });
+    });
+}
+
+/// This process's thread ids, by a snapshot of the system's threads.
+fn snapshot() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let mut ids = Vec::new();
+    // SAFETY: a snapshot read and closed here.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return ids;
+        }
+        let me = GetCurrentProcessId();
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        let mut ok = Thread32First(snap, &mut entry) != 0;
+        while ok {
+            if entry.th32OwnerProcessID == me {
+                ids.push(entry.th32ThreadID);
+            }
+            ok = Thread32Next(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+    }
+    ids
+}
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -281,41 +331,27 @@ unsafe extern "system" {
 }
 
 impl Cycles {
-    /// Opens the threads not yet known and closes those gone.
-    fn find(&mut self) {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-        };
-        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenThread, THREAD_QUERY_INFORMATION};
-        // SAFETY: a snapshot read and closed here; handles kept in the map
-        // and closed when their thread is gone.
+    /// Opens the threads of `alive` not yet known and closes those gone.
+    fn merge(&mut self, alive: &[u32]) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_INFORMATION};
+        if alive.is_empty() {
+            return;
+        }
+        // SAFETY: handles kept in the map and closed when their thread is
+        // gone, under the lock every reader holds.
         unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snap == INVALID_HANDLE_VALUE {
-                return;
-            }
-            let me = GetCurrentProcessId();
-            let mut alive = std::collections::HashSet::new();
-            let mut entry: THREADENTRY32 = std::mem::zeroed();
-            entry.dwSize = size_of::<THREADENTRY32>() as u32;
-            let mut ok = Thread32First(snap, &mut entry) != 0;
-            while ok {
-                if entry.th32OwnerProcessID == me {
-                    let id = entry.th32ThreadID;
-                    alive.insert(id);
-                    if let std::collections::hash_map::Entry::Vacant(v) = self.threads.entry(id) {
-                        let h = OpenThread(THREAD_QUERY_INFORMATION, 0, id);
-                        if !h.is_null() {
-                            let mut start = 0usize;
-                            NtQueryInformationThread(h as isize, 9, (&raw mut start).cast(), 8, std::ptr::null_mut());
-                            v.insert((h as usize, start, cycles_of(h as usize)));
-                        }
+            for &id in alive {
+                if let std::collections::hash_map::Entry::Vacant(v) = self.threads.entry(id) {
+                    let h = OpenThread(THREAD_QUERY_INFORMATION, 0, id);
+                    if !h.is_null() {
+                        let mut start = 0usize;
+                        NtQueryInformationThread(h as isize, 9, (&raw mut start).cast(), 8, std::ptr::null_mut());
+                        v.insert((h as usize, start, cycles_of(h as usize)));
                     }
                 }
-                ok = Thread32Next(snap, &mut entry) != 0;
             }
-            CloseHandle(snap);
+            let alive: std::collections::HashSet<u32> = alive.iter().copied().collect();
             self.threads.retain(|id, t| {
                 let keep = alive.contains(id);
                 if !keep {
@@ -393,12 +429,16 @@ pub(crate) fn presented(frame: u64) {
     };
     let (waited, waits) = (read(|s| &s.waited), read(|s| &s.waits));
     let Some(l) = last.as_mut() else {
-        let mut cycles = Cycles::default();
-        cycles.find();
-        *last = Some(Last { at: now, waited, waits, frames: 0, said: 0, cycles });
+        finder();
+        *last = Some(Last { at: now, waited, waits, frames: 0, said: 0 });
         return;
     };
-    let mut busy = l.cycles.since();
+    // The finder holds the lock only to merge; a present that meets it held
+    // counts its cycles with the next one's.
+    let mut busy = match FOUND.try_lock() {
+        Ok(mut found) => found.as_mut().map_or_else(Vec::new, Cycles::since),
+        Err(_) => Vec::new(),
+    };
     let ms = now.duration_since(l.at).as_secs_f64() * 1e3;
     l.frames += 1;
     if ms > limit as f64 {
@@ -455,9 +495,6 @@ pub(crate) fn presented(frame: u64) {
             all as f64 / 1e6,
             ran.join("; "),
         );
-    }
-    if l.frames % FIND_EVERY == 0 {
-        l.cycles.find();
     }
     l.at = now;
     l.waited = waited;
