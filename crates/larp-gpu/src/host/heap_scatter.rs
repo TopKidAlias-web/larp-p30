@@ -496,6 +496,9 @@ pub(super) fn send(host: &Host, number: u64, heap: &[&CopyRef<'_>]) -> bool {
     let _zone = larp_tracy::zone!("heap_scatter");
     let Some(sc) = scatter(host) else { return false };
     let Some(first) = heap.first() else { return true };
+    if async_on() {
+        return send_async(host, number, heap);
+    }
     let dst = first.to;
     let pieces: Vec<(usize, u64, u64, u64)> = heap.iter().enumerate().map(|(i, c)| (i, c.at, c.offset, c.len)).collect();
     let (mut parts, trimmed) = trim(&pieces);
@@ -591,6 +594,221 @@ pub(super) fn send(host: &Host, number: u64, heap: &[&CopyRef<'_>]) -> bool {
     COUNTS[JOBS].fetch_add((words.len() / 3) as u64, Ordering::Relaxed);
     COUNTS[DISPATCHES].fetch_add(batches.len() as u64, Ordering::Relaxed);
     true
+}
+
+/// `LARP_HEAP_SCATTER_ASYNC` (on unless `0`/`off`): a send's trim, jobs,
+/// job upload, list and `ExecuteCommandLists` are done by a thread of its
+/// own ([`worker`]) instead of the submitting thread.
+///
+/// L25 (run of December 9, capture B): the graphics queue stood idle 11.6%
+/// of the steady seconds, all of it "the CPU had not sent the next
+/// submission", all on the title's submitting thread; in those gaps that
+/// thread ran two thirds of the time, and [`send`] was its largest part
+/// (with its own `ExecuteCommandLists`, 18.6% of the thread, ~1.5 ms a
+/// frame over ~7.4 sends). Its work now runs beside the rest of the
+/// submission (the copy queue's runs, the sparse and card-before stages,
+/// the lists' own `ExecuteCommandLists`).
+///
+/// The same ordering as [`send`]'s:
+/// - the scatter fence's value is taken here, under the submission lock,
+///   in send order ([`SENT`]), and the worker takes the sends in that order
+///   (one channel, one thread): the scatter queue's lists and signals go
+///   in the same order, each value signalled once and rising;
+/// - the copy queue's fence value the scatter must wait for is read here,
+///   after [`Host::signal_copies`] (as [`send`] does), and the worker puts
+///   that wait on the scatter queue before the list;
+/// - [`behind`] and [`copy_queue_behind`] put their queues behind the
+///   value taken here: a queue `Wait` for a value not yet signalled is
+///   allowed, and the queue runs nothing after it until the worker's
+///   signal. No CPU waits for the scatter fence (it is only polled), and
+///   the worker takes no lock a CPU wait for a submission holds.
+///   No cycle: the scatter waits only for copy-queue values signalled
+///   before its value was taken; the copy queue waits for it only behind
+///   those.
+/// - an offset past 32 bits: the check here is on the pieces, whose parts
+///   are within them ([`fits`]), so the worker's [`jobs`] cannot refuse a
+///   send this one let through; one it would refuse goes on the copy queue
+///   from here, as [`send`]'s refusal does.
+/// - lifetimes: the job takes its own references to the destination and
+///   every source; its upload memory and list are kept until `number` has
+///   finished, which runs behind the scatter, as in [`send`].
+pub(super) fn async_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_HEAP_SCATTER_ASYNC", "fed heap scatter prepared and sent by a thread of its own")
+}
+
+/// No byte of a non-empty piece lies past what a job's words hold: then
+/// [`jobs`] takes every part [`trim`] makes of them (each lies within its
+/// piece, at the same distance from the piece's start in the heap and in
+/// its source).
+pub(super) fn fits(pieces: &[(usize, u64, u64, u64)]) -> bool {
+    pieces
+        .iter()
+        .filter(|p| p.3 != 0)
+        .all(|p| p.1 + p.3 < u64::from(u32::MAX) && p.2 + p.3 < u64::from(u32::MAX))
+}
+
+/// One send for the worker: pieces as [`trim`] takes them, but each
+/// piece's first field its source's index in `sources`.
+struct Job {
+    number: u64,
+    value: u64,
+    copied: u64,
+    dst: ID3D12Resource,
+    sources: Vec<ID3D12Resource>,
+    pieces: Vec<(usize, u64, u64, u64)>,
+}
+// SAFETY: D3D12 resources are free-threaded; the job is moved, not shared.
+unsafe impl Send for Job {}
+
+static WORKER: OnceLock<Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+
+fn worker() -> &'static Mutex<std::sync::mpsc::Sender<Job>> {
+    WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new().name("larp-heap-scatter".into()).spawn(move || {
+            // The submission's lists wait on the card for this thread's
+            // signal: as urgent as the title's submitting thread.
+            // SAFETY: plain calls on this thread.
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            }
+            while let Ok(job) = rx.recv() {
+                let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)));
+                if sent.is_err() {
+                    super::fail(format_args!("the fed heap scatter's thread panicked"));
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            super::fail(format_args!("the fed heap scatter's thread could not be started ({e})"));
+        }
+        Mutex::new(tx)
+    })
+}
+
+fn send_async(host: &Host, number: u64, heap: &[&CopyRef<'_>]) -> bool {
+    let mut sources: Vec<ID3D12Resource> = Vec::new();
+    let mut last: Option<(*mut std::ffi::c_void, usize)> = None;
+    let mut pieces: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(heap.len());
+    for c in heap {
+        let raw = c.from.as_raw();
+        let k = match last {
+            Some((r, k)) if r == raw => k,
+            _ => {
+                let k = match sources.iter().position(|s| s.as_raw() == raw) {
+                    Some(k) => k,
+                    None => {
+                        sources.push(c.from.clone());
+                        sources.len() - 1
+                    }
+                };
+                last = Some((raw, k));
+                k
+            }
+        };
+        pieces.push((k, c.at, c.offset, c.len));
+    }
+    if !fits(&pieces) {
+        COUNTS[FALLBACKS].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    // Behind everything the copy queue was sent so far.
+    host.signal_copies();
+    let copied = host.copy_sent.load(Ordering::Acquire);
+    let value = SENT.load(Ordering::Relaxed) + 1;
+    let job = Job { number, value, copied, dst: heap[0].to.clone(), sources, pieces };
+    if worker().lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
+        super::fail(format_args!("the fed heap scatter's thread is gone"));
+    }
+    SENT.store(value, Ordering::Release);
+    true
+}
+
+/// The worker's part of a send: what [`send`] does from its trim on, the
+/// signal made whether or not the send wrote any byte (its value was taken).
+fn run(job: Job) {
+    let Some(host) = crate::host::host() else {
+        super::fail(format_args!("the fed heap scatter: no host"));
+    };
+    let Some(sc) = SCATTER.get().and_then(Option::as_ref) else {
+        super::fail(format_args!("the fed heap scatter: a send with no scatter"));
+    };
+    let Job { number, value, copied, dst, sources, pieces } = job;
+    let (mut parts, trimmed) = trim(&pieces);
+    let Some((words, batches)) = jobs(&mut parts) else {
+        super::fail(format_args!("the fed heap scatter: an offset past 32 bits after the check"));
+    };
+    let bytes: u64 = parts.iter().map(|p| p.len).sum();
+    COUNTS[SENDS].fetch_add(1, Ordering::Relaxed);
+    COUNTS[PIECES].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+    COUNTS[PARTS].fetch_add(parts.len() as u64, Ordering::Relaxed);
+    COUNTS[BYTES].fetch_add(bytes, Ordering::Relaxed);
+    COUNTS[TRIMMED].fetch_add(trimmed, Ordering::Relaxed);
+    if copied > WAITED_COPY.load(Ordering::Relaxed) {
+        WAITED_COPY.store(copied, Ordering::Relaxed);
+        // SAFETY: a plain query; our queue and the copy queue's fence, at a
+        // value whose signal is on the copy queue.
+        if unsafe { host.copy_fence.GetCompletedValue() } < copied
+            && let Err(e) = unsafe { sc.queue.Wait(&host.copy_fence, copied) }
+        {
+            super::fail(format_args!("the scatter queue could not be told to wait for the copy queue ({e})"));
+        }
+    }
+    if batches.is_empty() {
+        // SAFETY: our queue and fence.
+        if let Err(e) = unsafe { sc.queue.Signal(&sc.fence, value) } {
+            super::fail(format_args!("the fed heap scatter could not be signalled ({e})"));
+        }
+        return;
+    }
+    let len = (words.len() * 4) as u64;
+    let piece = {
+        let mut made = None;
+        loop {
+            let cut = JOB_STAGING.lock().unwrap_or_else(|e| e.into_inner()).cut_from(len, &mut made);
+            match cut {
+                Ok(piece) => break piece,
+                Err(want) => match want.make() {
+                    Some(m) => made = Some(m),
+                    None => super::fail(format_args!("no upload memory for the fed heap scatter's jobs")),
+                },
+            }
+        }
+    };
+    // SAFETY: the piece's mapping holds `len` bytes, written only here.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), piece.data, len as usize) };
+    JOB_STAGING.lock().unwrap_or_else(|e| e.into_inner()).taken(piece.arena, number);
+    let own = piece.arena.is_none().then(|| piece.buffer.clone());
+    let Some((lease, list)) = list(host) else {
+        super::fail(format_args!("no list for the fed heap scatter"));
+    };
+    // SAFETY: as in [`send`]; the job holds the sources and the destination,
+    // and the caller keeps them until `number` has finished.
+    let sent = unsafe {
+        crate::submitzones::host(|| -> windows::core::Result<()> {
+            record(
+                &list,
+                (&sc.root, &sc.pso),
+                piece.buffer.GetGPUVirtualAddress() + piece.offset,
+                dst.GetGPUVirtualAddress(),
+                &batches,
+                |k| sources[k].GetGPUVirtualAddress(),
+            );
+            list.Close()?;
+            sc.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            sc.queue.Signal(&sc.fence, value)?;
+            Ok(())
+        })
+    };
+    if let Err(e) = sent {
+        super::fail(format_args!("the fed heap scatter could not be sent ({e})"));
+    }
+    lease.closed();
+    LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, own));
+    COUNTS[JOBS].fetch_add((words.len() / 3) as u64, Ordering::Relaxed);
+    COUNTS[DISPATCHES].fetch_add(batches.len() as u64, Ordering::Relaxed);
 }
 
 /// Records the scatter of `batches` into the open `list`: the jobs at
@@ -792,6 +1010,114 @@ mod tests {
         assert_eq!(by_parts(heap, sources, &parts), want, "parts differ from the copies in order: {pieces:?}");
         let (words, batches) = jobs(&mut parts).expect("offsets fit");
         assert_eq!(by_jobs(heap, sources, &words, &batches), want, "jobs differ from the copies in order");
+    }
+
+    #[test]
+    fn fits_lets_through_only_sends_jobs_take_whole() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let edge = u64::from(u32::MAX);
+        for _ in 0..20_000 {
+            let n = 1 + rng.below(6) as usize;
+            let pieces: Vec<(usize, u64, u64, u64)> = (0..n)
+                .map(|_| {
+                    let len = rng.below(9);
+                    let near = |r: &mut Rng| if r.below(3) == 0 { edge - r.below(16) } else { r.below(1 << 20) };
+                    (rng.below(2) as usize, near(&mut rng).saturating_sub(len), near(&mut rng).saturating_sub(len), len)
+                })
+                .collect();
+            let (mut parts, _) = trim(&pieces);
+            let taken = jobs(&mut parts).is_some();
+            if fits(&pieces) {
+                assert!(taken, "fits let through a send jobs refuses: {pieces:?}");
+            }
+        }
+        assert!(!fits(&[(0, edge - 4, 0, 4)]));
+        assert!(!fits(&[(0, 0, edge - 2, 4)]));
+        assert!(fits(&[(0, edge - 4, 0, 3)]));
+        // Empty pieces leave no part: never a reason to refuse.
+        assert!(fits(&[(0, edge + 10, edge + 10, 0)]));
+    }
+
+    #[test]
+    fn pieces_keyed_by_source_write_what_pieces_keyed_by_piece_write() {
+        // `send` trims with each piece's own index and maps parts to sources
+        // after; `run` trims with each piece's source index (parts of one
+        // source may then join). Both leave the heap as the copies in order.
+        let mut rng = Rng(0x94D0_49BB_1331_11EB);
+        for _ in 0..2000 {
+            let heap = 64 + rng.below(3000) as usize;
+            let nsrc = 1 + rng.below(3) as usize;
+            let sources: Vec<Vec<u8>> = (0..nsrc).map(|_| (0..heap + 128).map(|_| rng.next() as u8).collect()).collect();
+            let n = rng.below(60) as usize;
+            let by_source: Vec<(usize, u64, u64, u64)> = (0..n)
+                .map(|_| {
+                    let s = rng.below(nsrc as u64) as usize;
+                    let len = rng.below(200).min(heap as u64);
+                    let dst = rng.below(heap as u64 - len + 1);
+                    // Often the next bytes of the source too: parts that join.
+                    let src = if rng.below(2) == 0 { dst } else { rng.below(heap as u64 + 128 - len + 1) };
+                    (s, dst, src, len)
+                })
+                .collect();
+            let want = sequential(heap, &sources, &by_source);
+            let (mut a, _) = trim(&by_source);
+            let (wa, ba) = jobs(&mut a).expect("offsets fit");
+            assert_eq!(by_jobs(heap, &sources, &wa, &ba), want);
+            let by_piece: Vec<(usize, u64, u64, u64)> = by_source.iter().enumerate().map(|(i, p)| (i, p.1, p.2, p.3)).collect();
+            let (mut b, _) = trim(&by_piece);
+            for p in &mut b {
+                p.source = by_source[p.source].0;
+            }
+            let (wb, bb) = jobs(&mut b).expect("offsets fit");
+            assert_eq!(by_jobs(heap, &sources, &wb, &bb), want);
+        }
+    }
+
+    /// The submitting thread's part of a send at L25's scale (~1,270
+    /// pieces a send, 7.4 sends a frame), synchronous against with the
+    /// worker: the worker's part off that thread. Run with `--ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "timing"]
+    fn send_cpu_time_on_the_submitting_thread() {
+        let mut rng = Rng(11);
+        let mut pieces = Vec::new();
+        let mut at = 0u64;
+        for _ in 0..1270 {
+            let len = 64 + rng.below(4000);
+            if rng.below(5) == 0 {
+                at = rng.below(180 << 20);
+            }
+            pieces.push((rng.below(8) as usize, at, rng.below(32 << 20), len));
+            at += len;
+        }
+        let rounds = 2000;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            let by_piece: Vec<(usize, u64, u64, u64)> = pieces.iter().enumerate().map(|(i, p)| (i, p.1, p.2, p.3)).collect();
+            let (mut parts, _) = trim(std::hint::black_box(&by_piece));
+            for q in &mut parts {
+                q.source = pieces[q.source].0;
+            }
+            std::hint::black_box(jobs(&mut parts));
+        }
+        let sync_us = t.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            let mut sources: Vec<usize> = Vec::new();
+            let mut v: Vec<(usize, u64, u64, u64)> = Vec::with_capacity(pieces.len());
+            for p in std::hint::black_box(&pieces) {
+                let k = sources.iter().position(|&s| s == p.0).unwrap_or_else(|| {
+                    sources.push(p.0);
+                    sources.len() - 1
+                });
+                v.push((k, p.1, p.2, p.3));
+            }
+            std::hint::black_box(fits(&v));
+            std::hint::black_box(v);
+        }
+        let async_us = t.elapsed().as_secs_f64() * 1e6 / f64::from(rounds);
+        println!("a send's trim and jobs: {sync_us:.1} us on the submitting thread; with the worker: {async_us:.1} us there (the list, its upload and ExecuteCommandLists also leave it)");
     }
 
     #[test]

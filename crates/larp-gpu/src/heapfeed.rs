@@ -588,6 +588,25 @@ fn take_all(feed: &mut Feed, number: u64) -> Vec<Queued> {
     QUEUED.store(false, Ordering::Release);
     let mut all = std::mem::take(&mut feed.queued);
     take_queued_pieces(&all, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+    if shards_on() && merge_on() {
+        let mut runs: Vec<Vec<Queued>> = Vec::new();
+        for shard in &SHARD {
+            let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+            if s.queued.is_empty() {
+                continue;
+            }
+            let queued = std::mem::take(&mut s.queued);
+            let Shard { staging, .. } = &mut *s;
+            take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| staging.taken(arena, number));
+            drop(s);
+            runs.push(queued);
+        }
+        if !runs.is_empty() {
+            runs.push(all);
+            all = merge_by_key(runs, |q| q.seq);
+        }
+        return all;
+    }
     if shards_on() {
         let mut more = false;
         for shard in &SHARD {
@@ -607,6 +626,63 @@ fn take_all(feed: &mut Feed, number: u64) -> Vec<Queued> {
         }
     }
     all
+}
+
+/// `LARP_FEED_TAKE_MERGE` (on unless `0`/`off`): [`take_all`] puts the
+/// feed's and the shards' copies in ticket order by merging them (each is
+/// in ticket order already: a ticket is taken under the lock its copy is
+/// queued under) into one vector of the whole length, instead of growing
+/// one vector shard by shard and sorting it. L25 capture B: `take_all` was
+/// 10% of the title's submitting thread (its stable sort 3.2%, the
+/// vector's growth 2.2%, ~0.8 ms a frame). Same order: tickets are
+/// unique, so the merge's order is the sort's.
+fn merge_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_FEED_TAKE_MERGE", "fed heap copies taken by a merge in ticket order")
+}
+
+/// `runs` as one vector in `key` order (for [`take_all`], [`Queued::seq`]:
+/// unique). A run out of order (none should be) is sorted first; equal keys
+/// keep the order of their runs, then their place in the run.
+fn merge_by_key<T>(mut runs: Vec<Vec<T>>, key: impl Fn(&T) -> u64) -> Vec<T> {
+    runs.retain(|r| !r.is_empty());
+    for r in &mut runs {
+        if !r.is_sorted_by_key(&key) {
+            r.sort_by_key(&key);
+        }
+    }
+    match runs.len() {
+        0 => return Vec::new(),
+        1 => return runs.pop().unwrap_or_default(),
+        _ => {}
+    }
+    let total = runs.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    let mut iters: Vec<std::iter::Peekable<std::vec::IntoIter<T>>> =
+        runs.into_iter().map(|r| r.into_iter().peekable()).collect();
+    // Least ticket first: a heap of (ticket, run).
+    let mut heads: std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>> = iters
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(k, it)| it.peek().map(|q| std::cmp::Reverse((key(q), k))))
+        .collect();
+    while let Some(std::cmp::Reverse((first, k))) = heads.pop() {
+        let it = &mut iters[k];
+        // Take this run's items while they come before every other head
+        // (an equal key of a later run after them).
+        let bound = heads.peek().map(|r| r.0);
+        if let Some(q) = it.next() {
+            debug_assert_eq!(key(&q), first);
+            out.push(q);
+        }
+        while let Some(q) = it.next_if(|q| bound.is_none_or(|(b, j)| (key(q), k) < (b, j))) {
+            out.push(q);
+        }
+        if let Some(q) = it.peek() {
+            heads.push(std::cmp::Reverse((key(q), k)));
+        }
+    }
+    out
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -2041,6 +2117,98 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 
 #[cfg(test)]
 mod tests {
+    /// [`take_all`]'s ordering at L25's scale: ~1,270 copies a send over
+    /// the feed and 32 shards, as the old growth and stable sort against
+    /// the merge. Items of `Queued`'s size. `--ignored --nocapture`.
+    #[test]
+    #[ignore = "timing"]
+    fn take_all_order_time() {
+        #[derive(Clone)]
+        struct Item {
+            seq: u64,
+            _rest: [u64; 8],
+        }
+        println!("Queued: {} bytes, the item: {}", std::mem::size_of::<Queued>(), std::mem::size_of::<Item>());
+        let mut x = 99u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut seq = 0u64;
+        let mut runs: Vec<Vec<Item>> = (0..33).map(|_| Vec::new()).collect();
+        for _ in 0..1270 {
+            seq += 1;
+            runs[(next() % 33) as usize].push(Item { seq, _rest: [0; 8] });
+        }
+        let rounds = 5000;
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            let runs = std::hint::black_box(runs.clone());
+            let mut it = runs.into_iter();
+            let mut all = it.next().unwrap_or_default();
+            for r in it {
+                all.extend(r);
+            }
+            all.sort_by_key(|q| q.seq);
+            std::hint::black_box(all);
+        }
+        let old = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            let runs = std::hint::black_box(runs.clone());
+            std::hint::black_box(merge_by_key(runs, |q| q.seq));
+        }
+        let new = t.elapsed();
+        // Both include the clone of the runs; time it alone.
+        let t = std::time::Instant::now();
+        for _ in 0..rounds {
+            std::hint::black_box(runs.clone());
+        }
+        let clone = t.elapsed();
+        let us = |d: std::time::Duration| (d.saturating_sub(clone)).as_secs_f64() * 1e6 / f64::from(rounds);
+        println!("take_all order: grow and sort {:.1} us, merge {:.1} us a send", us(old), us(new));
+    }
+
+    #[test]
+    fn merge_by_key_is_the_stable_sort_of_the_runs_joined() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..3000 {
+            let nruns = (next() % 34) as usize;
+            let mut runs: Vec<Vec<(u64, usize, usize)>> = Vec::new();
+            for r in 0..nruns {
+                let n = (next() % 40) as usize;
+                // Keys rising inside a run (as tickets are), sometimes equal
+                // across runs; now and then a run out of order.
+                let mut k = next() % 50;
+                let mut run: Vec<(u64, usize, usize)> = (0..n)
+                    .map(|i| {
+                        k += next() % if round % 7 == 0 { 2 } else { 30 };
+                        (k, r, i)
+                    })
+                    .collect();
+                if next() % 50 == 0 {
+                    run.reverse();
+                }
+                runs.push(run);
+            }
+            let mut want: Vec<(u64, usize, usize)> = runs.iter().map(|r| {
+                let mut r = r.clone();
+                r.sort_by_key(|q| q.0);
+                r
+            }).flatten().collect();
+            want.sort_by_key(|q| q.0);
+            assert_eq!(merge_by_key(runs, |q| q.0), want);
+        }
+    }
+
     use super::*;
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
