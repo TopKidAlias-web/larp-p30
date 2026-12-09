@@ -433,6 +433,8 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    /// Pages of the system's ([`Memory::zeroed_pages`]), not the heap's.
+    pages: bool,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -445,7 +447,24 @@ impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        Arc::new(Memory { at, len, pages: false })
+    }
+
+    /// `len` zeroed bytes in pages the system commits zeroed: nothing is
+    /// written here, the pages are zeroed as each is first touched (by the
+    /// storage worker that writes it). The heap's (`zeroed`) for a small
+    /// `len` or where the system has none.
+    fn zeroed_pages(len: usize) -> Arc<Memory> {
+        #[cfg(windows)]
+        if len >= PAGES_FROM {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            // SAFETY: a new private allocation, freed only by `drop`.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+            if !at.is_null() {
+                return Arc::new(Memory { at: at.cast(), len, pages: true });
+            }
+        }
+        Self::zeroed(len)
     }
 
     /// The bytes, to read.
@@ -461,6 +480,13 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.pages {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: `zeroed_pages`' allocation, released only here.
+            unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
+            return;
+        }
         // SAFETY: the box `zeroed` made, freed only here.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
     }
@@ -750,6 +776,13 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // `LARP_MIPS_PAGES`: the buffer made before the lock, of zeroed pages
+    // (L21's capture: in a camera-turn burst `read_into` was 47 samples a
+    // second on the title's submitting thread, nearly all the heap's zeroing
+    // of new memory and its first-touch faults, inside the mips lock that
+    // storage workers and the title's streaming thread wait for). The same
+    // bytes: zeroes.
+    let mut made = pages().then(|| Memory::zeroed_pages(len as usize));
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -801,7 +834,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
+        let memory = made.take().unwrap_or_else(|| Memory::zeroed(len as usize));
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -810,6 +843,18 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         BUFFERS.fetch_add(1, Relaxed);
         at
     })
+}
+
+/// [`Memory::zeroed_pages`] takes system pages from this size on (below, a
+/// heap block's zeroing costs less than the calls).
+const PAGES_FROM: usize = 64 << 10;
+
+/// `LARP_MIPS_PAGES` (on unless `0`/`off`): [`read_into`]'s buffers are made
+/// before the mips lock is taken, large ones of system pages
+/// ([`Memory::zeroed_pages`]).
+fn pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_MIPS_PAGES", "mip reads: buffers made before the lock, of zeroed pages")
 }
 
 /// Every read of the handle's open change has been asked for
@@ -2850,5 +2895,71 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod pages_tests {
+    use super::{Memory, PAGES_FROM};
+
+    #[test]
+    fn zeroed_pages_are_zeroes_written_and_read_back() {
+        for len in [1usize, 4095, PAGES_FROM - 1, PAGES_FROM, PAGES_FROM + 1, 3 << 20, (8 << 20) + 123] {
+            let m = Memory::zeroed_pages(len);
+            assert_eq!(m.len, len);
+            // SAFETY: the memory is `len` bytes, zeroed, held by `m`.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(m.at, len) };
+            assert!(bytes.iter().all(|&b| b == 0), "{len}: not zeroed");
+            bytes[len - 1] = 7;
+            bytes[0] = 9;
+            // SAFETY: as above.
+            let read = unsafe { m.bytes() };
+            assert_eq!((read[0], read[len - 1]), (9, if len == 1 { 9 } else { 7 }));
+        }
+    }
+
+    #[test]
+    #[ignore = "timing only"]
+    fn zeroed_pages_time() {
+        // Only the making is timed (on the title's thread); each buffer is
+        // then written whole (as storage workers do) and dropped, so that the
+        // next making finds written memory, as in a run.
+        for len in [256usize << 10, 1 << 20, 8 << 20] {
+            // The binary's heap: mimalloc's zeroed blocks (`Memory::zeroed`
+            // there), kept by its own pointer here.
+            fn mi(len: usize) -> std::sync::Arc<Memory> {
+                use std::alloc::GlobalAlloc;
+                let layout = std::alloc::Layout::from_size_align(len, 1).unwrap();
+                // SAFETY: a non-zero layout; leaked by the test (`pages: true`
+                // would free it wrongly, so it is forgotten below).
+                let at = unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
+                std::sync::Arc::new(Memory { at, len, pages: false })
+            }
+            let _ = mi;
+            for (name, make) in [("mimalloc zeroed", mi as fn(usize) -> std::sync::Arc<Memory>), ("pages", Memory::zeroed_pages)] {
+                let mut made = std::time::Duration::ZERO;
+                let mut held = Vec::new();
+                for i in 0..400 {
+                    let t = std::time::Instant::now();
+                    let m = make(len);
+                    made += t.elapsed();
+                    // SAFETY: `len` bytes held by `m`.
+                    unsafe { std::ptr::write_bytes(m.at, 0xa5, len) };
+                    held.push(m);
+                    if i % 8 == 7 {
+                        for m in held.drain(..) {
+                            if !m.pages {
+                                use std::alloc::GlobalAlloc;
+                                let layout = std::alloc::Layout::from_size_align(m.len, 1).unwrap();
+                                // SAFETY: `mi`'s block, freed once; the Arc's drop is skipped.
+                                unsafe { mimalloc::MiMalloc.dealloc(m.at, layout) };
+                                std::mem::forget(m);
+                            }
+                        }
+                    }
+                }
+                println!("{} KiB: {name} {:.3} ms a making", len >> 10, made.as_secs_f64() * 1e3 / 400.0);
+            }
+        }
     }
 }

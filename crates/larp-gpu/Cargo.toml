@@ -39,6 +39,8 @@ cc = "1"
 
 [dev-dependencies]
 larp-shader = { workspace = true, features = ["host"] }
+# The `larp` binary's allocator, for timings that depend on it.
+mimalloc.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
