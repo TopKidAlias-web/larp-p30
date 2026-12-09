@@ -58,6 +58,9 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+    fn larp_d3d12ma_skip_small(on: i32);
+    #[cfg(test)]
+    fn larp_d3d12ma_tlsf_same(seed: u64, size: u64, steps: i32, ms_off: *mut f64, ms_on: *mut f64) -> i32;
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
@@ -73,6 +76,18 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
+/// `LARP_TLSF_SKIP_SMALL` (on unless `0`/`off`): the allocator's full search
+/// for a piece starts at the free list of the piece's size, not at the
+/// smallest (`d3d12ma/D3D12MemAlloc.cpp`). Lists below hold only smaller
+/// blocks, so every piece lands where it did. L21's capture: the walk was
+/// 180 of 215 samples under a texture pool's mutex in a camera-turn burst,
+/// storage threads placing landed textures while the render thread waited
+/// for the mutex (63 ms a second against 10).
+fn skip_small() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_TLSF_SKIP_SMALL", "texture heaps: full search from the piece's size")
+}
+
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
@@ -85,6 +100,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
+                    larp_d3d12ma_skip_small(i32::from(skip_small()));
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
@@ -188,4 +204,18 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tlsf_tests {
+    #[test]
+    fn full_search_from_the_size_list_places_every_piece_where_it_was() {
+        for (seed, steps) in [(0x9E37_79B9_7F4A_7C15u64, 20_000), (7, 60_000), (12_345, 60_000)] {
+            let (mut off, mut on) = (0.0f64, 0.0f64);
+            // SAFETY: a test helper over virtual blocks of its own.
+            let same = unsafe { super::larp_d3d12ma_tlsf_same(seed, 256 << 20, steps, &mut off, &mut on) };
+            println!("seed {seed}: {steps} steps, full search from the smallest list {off:.2} ms, from the size's {on:.2} ms");
+            assert_eq!(same, 1, "seed {seed}: a piece landed elsewhere");
+        }
+    }
 }

@@ -4842,6 +4842,8 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+int g_LarpTlsfSkipSmall = 1;
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4985,6 +4987,20 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done
+    // larp (`LARP_TLSF_SKIP_SMALL`, on unless 0): a list below allocSize's
+    // holds only blocks smaller than allocSize, which CheckBlock refuses, so
+    // the search starts at allocSize's list. Where no list from
+    // sizeForNextList's up had a block, nextListIndex was left 0 and the
+    // walk went through every free block of the heap (L21 capture: 180 of
+    // 215 samples under the pool's mutex at the CheckBlock below, storage
+    // threads placing textures, the render thread waiting for the mutex).
+    // The first block that fits is the same either way.
+    if (g_LarpTlsfSkipSmall)
+    {
+        const UINT32 least = GetListIndex(allocSize);
+        if (least > 0 && nextListIndex + 1 < least)
+            nextListIndex = least - 1;
+    }
     while (++nextListIndex < m_ListsCount)
     {
         nextListBlock = m_FreeList[nextListIndex];

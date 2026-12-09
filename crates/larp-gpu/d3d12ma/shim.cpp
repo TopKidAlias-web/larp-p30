@@ -193,3 +193,58 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *bytes += s.BlockBytes;
     }
 }
+
+namespace D3D12MA { extern int g_LarpTlsfSkipSmall; }
+
+// `LARP_TLSF_SKIP_SMALL`: whether the allocator's full search skips the free lists below the
+// request's size (`D3D12MemAlloc.cpp`, BlockMetadata_TLSF::CreateAllocationRequest).
+extern "C" void larp_d3d12ma_skip_small(int on) {
+    D3D12MA::g_LarpTlsfSkipSmall = on ? 1 : 0;
+}
+
+// For the layer's tests: the same random sequence of allocations and frees on two virtual blocks
+// of `size` bytes, one with the skip and one without; 1 where every allocation landed at the same
+// offset (or failed in both), with the time each took for its allocations in `ms_off`, `ms_on`.
+#include <chrono>
+#include <vector>
+extern "C" int larp_d3d12ma_tlsf_same(UINT64 seed, UINT64 size, int steps, double* ms_off, double* ms_on) {
+    std::vector<UINT64> got[2];
+    double ms[2] = {0, 0};
+    for (int pass = 0; pass < 2; ++pass) {
+        D3D12MA::g_LarpTlsfSkipSmall = pass;
+        D3D12MA::VIRTUAL_BLOCK_DESC desc = {};
+        desc.Size = size;
+        D3D12MA::VirtualBlock* block = nullptr;
+        if (FAILED(D3D12MA::CreateVirtualBlock(&desc, &block))) return -1;
+        std::vector<D3D12MA::VirtualAllocation> live;
+        UINT64 x = seed;
+        auto next = [&](UINT64 n) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x % n; };
+        for (int i = 0; i < steps; ++i) {
+            const UINT64 r = next(100);
+            if (r < 35 && !live.empty()) {
+                const size_t k = (size_t)next(live.size());
+                block->FreeAllocation(live[k]);
+                live[k] = live.back();
+                live.pop_back();
+                continue;
+            }
+            D3D12MA::VIRTUAL_ALLOCATION_DESC a = {};
+            // Mostly small pieces (a fragmented heap), some large textures at 64 KiB.
+            a.Size = r < 90 ? 256 + next(64 << 10) : (1 << 20) + next(8 << 20);
+            a.Alignment = r < 90 ? 256 : (64 << 10);
+            D3D12MA::VirtualAllocation alloc = {};
+            UINT64 offset = UINT64_MAX;
+            const auto t = std::chrono::steady_clock::now();
+            const HRESULT hr = block->Allocate(&a, &alloc, &offset);
+            ms[pass] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+            got[pass].push_back(SUCCEEDED(hr) ? offset : UINT64_MAX);
+            if (SUCCEEDED(hr)) live.push_back(alloc);
+        }
+        block->Clear();
+        block->Release();
+    }
+    D3D12MA::g_LarpTlsfSkipSmall = 1;
+    *ms_off = ms[0];
+    *ms_on = ms[1];
+    return got[0] == got[1] ? 1 : 0;
+}
