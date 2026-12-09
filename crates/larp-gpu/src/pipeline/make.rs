@@ -2507,6 +2507,7 @@ fn preload_done(made: u64) {
     }
     let not_written = super::blobs::queued_writes();
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    larp_core::logging::flush_and_write_directly();
     std::process::exit(0);
 }
 

@@ -212,6 +212,12 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    larp_core::logging::flush_and_write_directly();
+    result
+}
+
+fn run() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
