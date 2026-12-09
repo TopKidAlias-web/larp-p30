@@ -46,7 +46,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, s};
 
-use super::{CopyClass, CopyRef, Host, Spans};
+use super::{CopyClass, CopyRef, Host};
 
 /// Whether the fed heap's copies go as a scatter (default on).
 pub(super) fn on() -> bool {
@@ -66,42 +66,119 @@ pub(super) struct Part {
 
 /// `pieces` (source, dst, src, len), in the order they were taken, as
 /// disjoint parts: of each piece, the bytes no later piece writes. Returns
-/// them (in no particular order) and the bytes left out.
+/// them (in heap order) and the bytes left out.
+///
+/// L19 (run of December 9): the first version kept the covered bytes in a
+/// `Spans` B-tree, one insert and merge per piece from the last back; at
+/// 15,000-26,000 pieces a send that was ~25% of the render thread's
+/// samples (`Spans::add`, `find_leaf_edges_spanning_range`,
+/// `BTreeMap::insert`), as much as the `CopyBufferRegion`s it replaced.
+/// Now one sort and one sweep: at each boundary in heap order the piece
+/// taken last among those holding the byte wins, up to the next start or
+/// its end; a heap of the open pieces by order taken.
 pub(super) fn trim(pieces: &[(usize, u64, u64, u64)]) -> (Vec<Part>, u64) {
-    let mut covered = Spans::default();
-    let mut scratch = Vec::new();
-    let mut parts = Vec::with_capacity(pieces.len());
-    let mut trimmed = 0u64;
-    for &(source, dst, src, len) in pieces.iter().rev() {
-        if len == 0 {
+    let total: u64 = pieces.iter().map(|p| p.3).sum();
+    // (dst, order taken) in one word: one radix sort of plain integers.
+    // Offsets past 40 bits or more than 2^24 pieces take the general sort.
+    let packable = pieces.len() < (1 << 24) && pieces.iter().all(|p| p.1 < (1 << 40));
+    let mut keys: Vec<u64> = Vec::with_capacity(pieces.len());
+    let mut order: Vec<u32> = Vec::with_capacity(pieces.len());
+    if packable {
+        keys.extend(pieces.iter().enumerate().filter(|(_, p)| p.3 != 0).map(|(i, p)| (p.1 << 24) | i as u64));
+        radix_sort(&mut keys);
+        order.extend(keys.iter().map(|&k| (k & 0xff_ffff) as u32));
+    } else {
+        order.extend((0..pieces.len() as u32).filter(|&i| pieces[i as usize].3 != 0));
+        order.sort_by_key(|&i| (pieces[i as usize].1, i));
+    }
+    let mut parts: Vec<Part> = Vec::with_capacity(order.len());
+    let mut kept = 0u64;
+    let mut emit = |parts: &mut Vec<Part>, i: u32, x: u64, to: u64| {
+        let (source, dst, src, _) = pieces[i as usize];
+        let from = src + (x - dst);
+        match parts.last_mut() {
+            Some(last) if last.source == source && last.dst + last.len == x && last.src + last.len == from => {
+                last.len += to - x;
+            }
+            _ => parts.push(Part { source, dst: x, src: from, len: to - x }),
+        }
+        kept += to - x;
+    };
+    // Clusters in heap order: pieces each starting before the furthest end
+    // of those before it. A cluster of one overlaps nothing (most of them).
+    let mut c = 0usize;
+    let mut open: std::collections::BinaryHeap<(u32, u64)> = std::collections::BinaryHeap::new();
+    while c < order.len() {
+        let first = pieces[order[c] as usize];
+        let mut reach = first.1 + first.3;
+        let mut e = c + 1;
+        while e < order.len() && pieces[order[e] as usize].1 < reach {
+            let p = pieces[order[e] as usize];
+            reach = reach.max(p.1 + p.3);
+            e += 1;
+        }
+        if e == c + 1 {
+            emit(&mut parts, order[c], first.1, first.1 + first.3);
+            c = e;
             continue;
         }
-        let end = dst + len;
-        let mut cur = dst;
-        if let Some((_, &e)) = covered.0.range(..=dst).next_back()
-            && e > cur
-        {
-            cur = e.min(end);
-        }
-        let mut kept = 0u64;
-        for (&a, &b) in covered.0.range(cur..end) {
-            if a > cur {
-                parts.push(Part { source, dst: cur, src: src + (cur - dst), len: a - cur });
-                kept += a - cur;
+        // Overlapping: at each boundary the piece taken last among those
+        // holding the byte wins, up to the next start or its end.
+        open.clear();
+        let mut k = c;
+        let mut x = first.1;
+        while x < reach {
+            while k < e && pieces[order[k] as usize].1 <= x {
+                let p = pieces[order[k] as usize];
+                open.push((order[k], p.1 + p.3));
+                k += 1;
             }
-            cur = cur.max(b);
-            if cur >= end {
-                break;
+            while open.peek().is_some_and(|&(_, end)| end <= x) {
+                open.pop();
             }
+            // Inside a cluster some open piece holds every byte up to `reach`.
+            let Some(&(i, end)) = open.peek() else { break };
+            let to = if k < e { end.min(pieces[order[k] as usize].1) } else { end };
+            emit(&mut parts, i, x, to);
+            x = to;
         }
-        if cur < end {
-            parts.push(Part { source, dst: cur, src: src + (cur - dst), len: end - cur });
-            kept += end - cur;
-        }
-        trimmed += len - kept;
-        covered.add(dst, end, &mut scratch);
+        c = e;
     }
-    (parts, trimmed)
+    (parts, total - kept)
+}
+
+/// `keys` sorted, least significant 11 bits first, skipping digits all keys
+/// share.
+fn radix_sort(keys: &mut Vec<u64>) {
+    if keys.len() < 2 {
+        return;
+    }
+    let all_or = keys.iter().fold(0u64, |a, &k| a | k);
+    let all_and = keys.iter().fold(!0u64, |a, &k| a & k);
+    let differ = all_or ^ all_and;
+    let mut other = vec![0u64; keys.len()];
+    let mut shift = 0u32;
+    while shift < 64 {
+        if (differ >> shift) & 0x7ff != 0 {
+            let mut count = [0usize; 2048];
+            for &k in keys.iter() {
+                count[((k >> shift) & 0x7ff) as usize] += 1;
+            }
+            let mut at = 0usize;
+            for n in count.iter_mut() {
+                let here = *n;
+                *n = at;
+                at += here;
+            }
+            for &k in keys.iter() {
+                let d = ((k >> shift) & 0x7ff) as usize;
+                other[count[d]] = k;
+                count[d] += 1;
+            }
+            std::mem::swap(keys, &mut other);
+        }
+        shift += 11;
+    }
 }
 
 /// A job's bytes at most: a group of 64 threads copies one job.
@@ -122,7 +199,25 @@ pub(super) struct Batch {
 /// bytes and none crossing a multiple of [`JOB`] in the heap, grouped by
 /// source. `None` where an offset does not fit 32 bits.
 pub(super) fn jobs(parts: &mut [Part]) -> Option<(Vec<u32>, Vec<Batch>)> {
-    parts.sort_unstable_by_key(|p| (p.source, p.dst));
+    // [`trim`] gives parts in heap order: then one counting pass by source
+    // (a send reads a few arenas) keeps that order inside each source.
+    let sources = parts.iter().map(|p| p.source).max().map_or(0, |m| m + 1);
+    if sources <= 256 && parts.is_sorted_by_key(|p| p.dst) {
+        let mut at = vec![0usize; sources + 1];
+        for p in parts.iter() {
+            at[p.source + 1] += 1;
+        }
+        for k in 1..=sources {
+            at[k] += at[k - 1];
+        }
+        let copy = parts.to_vec();
+        for p in copy {
+            parts[at[p.source]] = p;
+            at[p.source] += 1;
+        }
+    } else {
+        parts.sort_unstable_by_key(|p| (p.source, p.dst));
+    }
     let mut words = Vec::with_capacity(parts.len() * 3 + parts.len() / 2);
     let mut batches: Vec<Batch> = Vec::new();
     for p in parts.iter() {
@@ -748,6 +843,85 @@ mod tests {
             }
             check(heap, &sources, &pieces);
         }
+    }
+
+    #[test]
+    fn trim_matches_the_copies_in_order_at_frame_scale() {
+        // As a frame's send: thousands of pieces, mostly adjacent runs,
+        // some rewriting bytes of earlier ones.
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for _ in 0..20 {
+            let heap = 1 << 20;
+            let sources: Vec<Vec<u8>> =
+                (0..3).map(|_| (0..heap + 4096).map(|_| rng.next() as u8).collect()).collect();
+            let mut pieces = Vec::new();
+            let mut at = 0u64;
+            for _ in 0..4000 {
+                let len = 1 + rng.below(512);
+                if rng.below(4) == 0 || at + len > heap as u64 {
+                    at = rng.below(heap as u64 - len);
+                }
+                let s = rng.below(3) as usize;
+                pieces.push((s, at, rng.below(heap as u64), len));
+                at += len;
+            }
+            check(heap, &sources, &pieces);
+        }
+    }
+
+    #[test]
+    #[ignore = "timing only"]
+    fn trim_time_at_frame_scale() {
+        let mut rng = Rng(7);
+        let mut pieces = Vec::new();
+        let mut at = 0u64;
+        for _ in 0..22_000 {
+            let len = 64 + rng.below(4000);
+            if rng.below(5) == 0 {
+                at = rng.below(180 << 20);
+            }
+            pieces.push((rng.below(8) as usize, at, rng.below(32 << 20), len));
+            at += len;
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            std::hint::black_box(trim(std::hint::black_box(&pieces)));
+        }
+        let new_ms = t.elapsed().as_secs_f64() * 20.0;
+        let mut keys: Vec<u64> = pieces.iter().enumerate().map(|(i, p)| (p.1 << 24) | i as u64).collect();
+        let t3 = std::time::Instant::now();
+        for _ in 0..50 {
+            let mut k = keys.clone();
+            radix_sort(&mut k);
+            std::hint::black_box(&k);
+        }
+        println!("radix alone: {:.3} ms", t3.elapsed().as_secs_f64() * 20.0);
+        let (parts, trimmed) = trim(&pieces);
+        let mut sorted: Vec<(u64, u64)> = pieces.iter().map(|p| (p.1, p.1 + p.3)).collect();
+        sorted.sort_unstable();
+        let (mut clusters, mut biggest, mut size, mut reach) = (0, 0, 0, 0u64);
+        for &(a, b) in &sorted {
+            if a >= reach { clusters += 1; size = 0; }
+            size += 1; biggest = biggest.max(size); reach = reach.max(b);
+        }
+        println!("parts {} trimmed {} clusters {} biggest {}", parts.len(), trimmed, clusters, biggest);
+        let t4 = std::time::Instant::now();
+        for _ in 0..50 {
+            let mut p = parts.iter().map(|p| Part { source: p.source, dst: p.dst, src: p.src & 0xffff_fff, len: p.len }).collect::<Vec<_>>();
+            std::hint::black_box(jobs(&mut p));
+        }
+        println!("jobs: {:.3} ms", t4.elapsed().as_secs_f64() * 20.0);
+        keys.sort_unstable();
+        let mut old = super::super::Spans::default();
+        let mut scratch = Vec::new();
+        let t2 = std::time::Instant::now();
+        for _ in 0..50 {
+            old.0.clear();
+            for &(_, d, _, l) in pieces.iter().rev() {
+                old.add(d, d + l, &mut scratch);
+            }
+        }
+        println!("trim: {new_ms:.3} ms a send of 22,000; the B-tree's adds alone: {:.3} ms", t2.elapsed().as_secs_f64() * 20.0);
     }
 
     #[test]
