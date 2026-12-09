@@ -705,13 +705,64 @@ struct Entry {
     chain: [u64; crate::writers::DEPTH],
 }
 
+/// A map by title slot of [`Registry`]: asked and changed one slot at a
+/// time, never walked in order, so hashed (`LARP_SLOTS_HASHED`, on unless
+/// `0`/`off`) or, with the switch off, a B-tree as before. Run L29's aim, on
+/// the submit thread: `forget_slot`'s B-tree removes and inserts under the
+/// registry's lock.
+enum SlotMap<V> {
+    Hashed(std::collections::HashMap<u64, V, crate::host::FastHash>),
+    Ordered(BTreeMap<u64, V>),
+}
+
+impl<V> Default for SlotMap<V> {
+    fn default() -> Self {
+        if slots_hashed() { Self::Hashed(Default::default()) } else { Self::Ordered(BTreeMap::new()) }
+    }
+}
+
+impl<V> SlotMap<V> {
+    fn get(&self, k: &u64) -> Option<&V> {
+        match self {
+            Self::Hashed(m) => m.get(k),
+            Self::Ordered(m) => m.get(k),
+        }
+    }
+    fn remove(&mut self, k: &u64) -> Option<V> {
+        match self {
+            Self::Hashed(m) => m.remove(k),
+            Self::Ordered(m) => m.remove(k),
+        }
+    }
+    fn insert(&mut self, k: u64, v: V) -> Option<V> {
+        match self {
+            Self::Hashed(m) => m.insert(k, v),
+            Self::Ordered(m) => m.insert(k, v),
+        }
+    }
+    fn contains_key(&self, k: &u64) -> bool {
+        self.get(k).is_some()
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Hashed(m) => m.len(),
+            Self::Ordered(m) => m.len(),
+        }
+    }
+}
+
+fn slots_hashed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_SLOTS_HASHED", "texture slots' registry maps hashed")
+}
+
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
-    by_handle: BTreeMap<u64, Shown>,
+    by_handle: SlotMap<Shown>,
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
@@ -722,7 +773,7 @@ struct Registry {
     /// title released ([`release`]): the view it was made from and the
     /// texture, until the slot is made again or made null ([`linger`]). The
     /// console's slot names the released memory until the title writes it.
-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
+    lingering: SlotMap<(Shown, Arc<Hosted>)>,
     /// By mip handle, in the order exchanged: the entries that wait behind
     /// the handle's entry until a drain has sent their texture's copies
     /// ([`handle_shows`], [`handle_sent`]).
@@ -5122,5 +5173,68 @@ mod keep_shown_tests {
         assert!(!should_keep_swap(1, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
         assert!(!should_keep_swap(1, SHOWED_COPIED, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
         assert!(!should_keep_swap(1, SHOWED_COPIED, None, &ok, &nd_bc1));
+    }
+}
+
+#[cfg(test)]
+mod slot_map_tests {
+    use super::SlotMap;
+    use std::collections::BTreeMap;
+
+    fn rng(mut seed: u64) -> impl FnMut() -> u64 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        }
+    }
+
+    /// Hashed and ordered answer every get, insert, remove, contains and
+    /// len alike.
+    #[test]
+    fn hashed_answers_as_ordered() {
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        let mut h: SlotMap<u64> = SlotMap::Hashed(Default::default());
+        let mut o: SlotMap<u64> = SlotMap::Ordered(BTreeMap::new());
+        for _ in 0..200_000 {
+            let k = next() % 5000 * 16;
+            match next() % 4 {
+                0 | 1 => {
+                    let v = next();
+                    assert_eq!(h.insert(k, v), o.insert(k, v));
+                }
+                2 => assert_eq!(h.remove(&k), o.remove(&k)),
+                _ => {
+                    assert_eq!(h.get(&k), o.get(&k));
+                    assert_eq!(h.contains_key(&k), o.contains_key(&k));
+                }
+            }
+            assert_eq!(h.len(), o.len());
+        }
+    }
+
+    /// Timing of a slot forgotten and shown again, as `forget_slot` and
+    /// `show` do on `by_handle` (run with --ignored).
+    #[test]
+    #[ignore]
+    fn hashed_time() {
+        for hashed in [false, true] {
+            let mut m: SlotMap<[u64; 4]> =
+                if hashed { SlotMap::Hashed(Default::default()) } else { SlotMap::Ordered(BTreeMap::new()) };
+            let mut next = rng(7);
+            let slots: Vec<u64> = (0..600_000).map(|_| 0x1_0000_0000 + next() % 1_250_000 * 32).collect();
+            for &k in &slots {
+                m.insert(k, [k; 4]);
+            }
+            let n = 3_000_000;
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                let k = slots[(i * 7919) % slots.len()];
+                let old = m.remove(&k);
+                m.insert(k, old.unwrap_or([0; 4]));
+            }
+            println!("hashed={hashed}: {:.0} ns a forget and show", t.elapsed().as_nanos() as f64 / n as f64);
+        }
     }
 }
