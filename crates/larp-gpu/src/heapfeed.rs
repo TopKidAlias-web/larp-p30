@@ -195,6 +195,13 @@ pub(crate) struct Queued {
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
     /// [`Staging::taken`] decrements `waiting` once per cut.
     pieces: u32,
+    /// The [`SEQ`] tickets of the first and last cut in this copy: taken
+    /// before the cut's bytes were read, so ordering copies by `seq` puts
+    /// a copy whose bytes were read later after one whose ticket came
+    /// first. Cuts are coalesced only when their tickets are consecutive,
+    /// so no other copy's ticket falls inside a coalesced one.
+    seq: u64,
+    seq_last: u64,
 }
 
 /// The card buffer and what it is of.
@@ -271,10 +278,17 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let released = match FEED.try_lock() {
+    let mut released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now),
         Err(_) => return,
     };
+    if shards_on() {
+        for shard in &SHARD {
+            if let Ok(mut s) = shard.try_lock() {
+                released.extend(s.staging.trim(finished, now));
+            }
+        }
+    }
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
     }
@@ -358,52 +372,241 @@ fn can_coalesce_span(
     }
 }
 
-impl Feed {
-    /// Appends a queued copy, coalescing with the previous entry when both
-    /// come from the same staging arena and touch contiguously in both upload
-    /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
-        if let Some(prev) = self.queued.last_mut()
-            && prev.buffer == buffer
-            && let Some(merged_len) =
-                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
-        {
-            prev.len = merged_len;
-            prev.pieces += 1;
-            return;
-        }
-        let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
-        if was_empty {
-            QUEUED.store(true, Ordering::Release);
-        }
-    }
+/// The ticket a cut takes before its bytes are read ([`Queued::seq`]): one
+/// count for the feed and every [`Shard`], so copies from all of them can
+/// be put back in the order their tickets were taken.
+static SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// A ticket for a cut whose bytes are read next. The read-modify-write is
+/// sequentially consistent, so the bytes read after it are not read
+/// before it.
+fn ticket() -> u64 {
+    SEQ.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Appends a queued copy to `queued`, coalescing with the previous entry
+/// when both come from the same staging arena, touch contiguously in both
+/// upload offset and card-buffer destination, and their tickets are
+/// consecutive (no other cut's ticket between them).
+fn push_queued_into(
+    queued: &mut Vec<Queued>,
+    buffer: ID3D12Resource,
+    offset: u64,
+    arena: Option<usize>,
+    at: u64,
+    len: u64,
+    seq: u64,
+) {
+    if let Some(prev) = queued.last_mut()
+        && prev.buffer == buffer
+        && prev.seq_last.checked_add(1) == Some(seq)
+        && let Some(merged_len) =
+            can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+    {
+        prev.len = merged_len;
+        prev.pieces += 1;
+        prev.seq_last = seq;
+        return;
+    }
+    let was_empty = queued.is_empty();
+    queued.push(Queued { buffer, offset, arena, at, len, pieces: 1, seq, seq_last: seq });
+    if was_empty {
+        QUEUED.store(true, Ordering::Release);
+    }
+}
+
+/// Title bytes `[from, to)` of the heap (from `start`) into upload memory
+/// cut from `staging`, and their copy queued in `queued`, in one section of
+/// the lock that holds both. `made`: upload memory made for this range's
+/// [`Want`] with the lock let go, taken first; what of it is not used stays
+/// there for the caller to drop with the lock let go. `Err`: the range
+/// needs upload memory not yet made, and nothing was taken or queued.
+fn queue_into(
+    staging: &mut Staging,
+    queued: &mut Vec<Queued>,
+    start: usize,
+    from: usize,
+    to: usize,
+    made: &mut Option<Made>,
+) -> Result<(), Want> {
+    let len = (to - from) as u64;
+    let Piece { buffer, offset, data, arena } = staging.cut_from(len, made)?;
+    let seq = ticket();
+    take(from, data, to - from);
+    push_queued_into(queued, buffer, offset, arena, (from - start) as u64, len, seq);
+    Ok(())
+}
+
+impl Feed {
     /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
-    /// memory made for this range's [`Want`] with the lock let go, taken
-    /// first; what of it is not used stays there for the caller to drop
-    /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
+    /// copy queued, in this one section of the feed's lock ([`queue_into`]).
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
-        let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
+            let len = (to - from) as u64;
+            let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+            let seq = ticket();
             let beside = &mut model[from - start..to - start];
             take(from, beside.as_mut_ptr(), to - from);
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            push_queued_into(&mut self.queued, buffer, offset, arena, (from - start) as u64, len, seq);
             return Ok(());
         }
-        take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        Ok(())
+        queue_into(&mut self.staging, &mut self.queued, start, from, to, made)
     }
+}
+
+/// `LARP_FEED_SHARDS=1`: once the card buffer is made, an announcement takes
+/// its bytes and queues its copy under its thread's [`Shard`] lock instead
+/// of the feed's one lock, so the title's recording threads do not wait on
+/// each other there. Every copy carries its [`ticket`], and a submission
+/// takes the copies of the feed and of every shard and sends them in
+/// ticket order ([`take_all`]). Off with the heap check (diagnostics), whose
+/// model is the feed's.
+fn shards_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FEED_SHARDS");
+        #[cfg(feature = "diagnostics")]
+        let on = on && !check_on();
+        if on {
+            tracing::info!(
+                shards = SHARDS,
+                "the fed graphics heap: announcements queue under their thread's own lock, sent in ticket order \
+                 (LARP_FEED_SHARDS)"
+            );
+        }
+        on
+    })
+}
+
+/// Shards: threads are given one in turn, so with no more announcing
+/// threads than this each has its own.
+const SHARDS: usize = 16;
+
+/// One thread's (or a few threads') part of the feed under
+/// `LARP_FEED_SHARDS`: its own upload arenas and its queued copies.
+struct Shard {
+    staging: Staging,
+    queued: Vec<Queued>,
+    /// [`OWN`] as this shard last took it, and its [`OWN_GEN`].
+    own: Option<Arc<Vec<(usize, usize)>>>,
+    own_gen: u64,
+}
+
+static SHARD: [Mutex<Shard>; SHARDS] = [const {
+    Mutex::new(Shard {
+        staging: Staging::new("upload memory of the fed graphics heap (a shard)", uploads_made),
+        queued: Vec::new(),
+        own: None,
+        own_gen: 0,
+    })
+}; SHARDS];
+
+/// The calling thread's shard, locked.
+fn shard() -> std::sync::MutexGuard<'static, Shard> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static AT: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+    }
+    SHARD[AT.with(|at| *at)].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The card's own ranges as [`cards_own`] last set them, for the shards,
+/// and a count bumped after each set: a shard takes the set again when the
+/// count moved.
+static OWN: Mutex<Option<Arc<Vec<(usize, usize)>>>> = Mutex::new(None);
+static OWN_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// [`written`] under `LARP_FEED_SHARDS` once the card buffer is made
+/// (`[start, stop)`, its title range): as [`written`], under the thread's
+/// [`Shard`] lock.
+fn written_sharded(address: usize, end: usize, event: Event, start: usize, stop: usize) {
+    let to = end.min(stop);
+    let mut at = address.max(start);
+    if at >= to {
+        return;
+    }
+    let mut made: Option<Made> = None;
+    let mut refused = false;
+    loop {
+        let mut s = shard();
+        let held = std::time::Instant::now();
+        let now_gen = OWN_GEN.load(Ordering::Acquire);
+        if s.own_gen != now_gen {
+            s.own = OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            s.own_gen = now_gen;
+        }
+        let Shard { staging, queued, own, .. } = &mut *s;
+        let own: &[(usize, usize)] = own.as_deref().map_or(&[], Vec::as_slice);
+        let mut wanted: Option<(Want, usize)> = None;
+        let mut kept = 0;
+        for (a, b) in outside(at, to, own) {
+            match queue_into(staging, queued, start, a, b, &mut made) {
+                Ok(()) => {
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                }
+                Err(want) => {
+                    wanted = Some((want, a));
+                    break;
+                }
+            }
+        }
+        let passed = wanted.as_ref().map_or(to, |w| w.1) - at;
+        if kept < passed {
+            if !refused {
+                count(REFUSED, 1);
+                refused = true;
+            }
+            count(REFUSED + 1, (passed - kept) as u64);
+        }
+        drop(s);
+        count(HELD_US, held.elapsed().as_micros() as u64);
+        drop(made.take());
+        let Some((want, a)) = wanted else { return };
+        match want.make() {
+            Some(m) => made = Some(m),
+            None => {
+                no_upload_memory();
+                return;
+            }
+        }
+        at = a;
+    }
+}
+
+/// Every copy queued so far, the feed's (`feed`, locked by the caller) and
+/// every shard's, their staging pieces taken by submission `number`, in
+/// ticket order.
+fn take_all(feed: &mut Feed, number: u64) -> Vec<Queued> {
+    QUEUED.store(false, Ordering::Release);
+    let mut all = std::mem::take(&mut feed.queued);
+    take_queued_pieces(&all, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+    if shards_on() {
+        let mut more = false;
+        for shard in &SHARD {
+            let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
+            if s.queued.is_empty() {
+                continue;
+            }
+            let queued = std::mem::take(&mut s.queued);
+            let Shard { staging, .. } = &mut *s;
+            take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| staging.taken(arena, number));
+            drop(s);
+            all.extend(queued);
+            more = true;
+        }
+        if more {
+            all.sort_by_key(|q| q.seq);
+        }
+    }
+    all
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -641,6 +844,13 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // Once the card buffer is made (its range published after its fill was
+    // queued), with the switch: the thread's own shard. Before, the feed's
+    // lock orders an announcement against the fill.
+    if stop != 0 && shards_on() {
+        written_sharded(address, end, event, start, stop);
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -732,6 +942,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => joined.push((a, b)),
         }
+    }
+    if shards_on() {
+        *OWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(joined.clone()));
+        OWN_GEN.fetch_add(1, Ordering::AcqRel);
     }
     feed().cards_own = joined;
 }
@@ -1772,12 +1986,10 @@ fn take_queued_pieces<T>(
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        let queued = take_all(&mut feed, number);
+        if queued.is_empty() {
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
     };
@@ -1794,12 +2006,10 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        let queued = take_all(&mut feed, number);
+        if queued.is_empty() {
             return;
         }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
     };
