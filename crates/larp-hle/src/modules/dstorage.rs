@@ -529,6 +529,9 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// Its times as it ran, under `LARP_SPIKE_MS` (for the status entry its
+    /// end writes).
+    run: Option<larp_gpu::stall::StorageRun>,
 }
 
 // SAFETY: as for `Lane`.
@@ -672,7 +675,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
+        let trace = stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -690,9 +693,10 @@ fn work(scheduler: &'static Scheduler) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+            stats::landing(&trace, || larp_gpu::mips::landed(into, result.is_ok()));
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        job.run = stats::ran(trace, &job.request);
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -795,6 +799,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            run: None,
         })
     }
 
@@ -809,7 +814,7 @@ impl Lanes {
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
-            lane.flush();
+            lane.flush(job.run.as_ref());
         }
     }
 
@@ -842,11 +847,12 @@ impl Lanes {
                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
                 Command::Status(mut status) => {
                     status.submitted = now;
+                    status.ahead = (lane.reads.len() + lane.running.len()) as u32;
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
-        lane.flush();
+        lane.flush(None);
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
@@ -872,7 +878,7 @@ impl Lane {
     }
 
     /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
+    fn flush(&mut self, by: Option<&larp_gpu::stall::StorageRun>) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
@@ -888,7 +894,7 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
-            stats::status_written(status.submitted);
+            stats::status_written(status.submitted, status.ahead, by);
         }
     }
 }
@@ -1028,6 +1034,8 @@ struct Status {
     index: u32,
     /// When the title submitted it.
     submitted: Stamp,
+    /// Reads submitted before it on its queue, not yet ended, at its Submit.
+    ahead: u32,
 }
 
 impl Drop for Status {
@@ -1071,6 +1079,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
             array,
             index,
             submitted: Stamp::now(),
+            ahead: 0,
         }),
     );
 }
@@ -1804,7 +1813,7 @@ mod queue_tests {
     fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
         unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
-        Command::Status(Status { array, index, submitted: Stamp::now() })
+        Command::Status(Status { array, index, submitted: Stamp::now(), ahead: 0 })
     }
 
     #[test]

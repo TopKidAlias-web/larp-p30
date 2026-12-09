@@ -45,31 +45,117 @@ pub(super) use off::*;
 
 #[cfg(not(feature = "diagnostics"))]
 mod off {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    use larp_gpu::stall::StorageRun;
+
+    use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
     use super::{Phase, Served};
 
     /// When a request or status entry was submitted: kept only under
     /// `LARP_SPIKE_MS`, for the spike lines' storage times.
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp(Option<std::time::Instant>);
+    pub(crate) struct Stamp(Option<Instant>);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp(larp_gpu::stall::spikes_on().then(std::time::Instant::now))
+            Stamp(larp_gpu::stall::spikes_on().then(Instant::now))
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
+    /// dstorage's five phases, the landing, and the mips lock in it.
+    const SLOTS: usize = 7;
+
+    thread_local! {
+        /// Under `LARP_SPIKE_MS`, while this worker runs a request: the
+        /// phase it is in and since when, and the nanoseconds charged to
+        /// each so far (exclusive, as the diagnostics build counts them).
+        static NOW: Cell<(Option<Phase>, Option<Instant>)> = const { Cell::new((None, None)) };
+        static SPENT: Cell<[u64; SLOTS]> = const { Cell::new([0; SLOTS]) };
     }
-    pub(crate) fn started(queued: Stamp) {
-        if let Some(at) = queued.0 {
-            larp_gpu::stall::storage(false, at.elapsed().as_micros() as u64);
+
+    fn boundary(next: Option<Phase>) -> Option<Phase> {
+        let now = Instant::now();
+        let (phase, since) = NOW.get();
+        if let (Some(phase), Some(since)) = (phase, since) {
+            let mut spent = SPENT.get();
+            spent[phase as usize] += now.duration_since(since).as_nanos() as u64;
+            SPENT.set(spent);
         }
+        NOW.set((next, Some(now)));
+        phase
     }
-    pub(crate) fn finished(_: &super::super::Request, _: Served) {}
-    pub(crate) fn status_written(submitted: Stamp) {
+
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        if !larp_gpu::stall::spikes_on() {
+            return f();
+        }
+        let outer = boundary(Some(phase));
+        let result = f();
+        boundary(outer);
+        result
+    }
+
+    /// A request a worker took, timed under `LARP_SPIKE_MS`: when it was
+    /// taken and how long it had waited (microseconds).
+    pub(crate) struct Trace(Option<(Instant, u64)>);
+
+    /// A worker takes a request submitted at `queued`.
+    pub(crate) fn started(queued: Stamp) -> Trace {
+        Trace(queued.0.map(|at| {
+            let waited = at.elapsed().as_micros() as u64;
+            larp_gpu::stall::storage(false, waited);
+            SPENT.set([0; SLOTS]);
+            NOW.set((None, None));
+            (Instant::now(), waited)
+        }))
+    }
+
+    /// Runs the landing of a request's bytes (`mips::landed`), timed.
+    pub(crate) fn landing<T>(trace: &Trace, f: impl FnOnce() -> T) -> T {
+        if trace.0.is_none() {
+            return f();
+        }
+        let at = Instant::now();
+        larp_gpu::mips::take_lock_wait();
+        let result = f();
+        let mut spent = SPENT.get();
+        spent[5] += at.elapsed().as_nanos() as u64;
+        spent[6] += larp_gpu::mips::take_lock_wait() * 1000;
+        SPENT.set(spent);
+        result
+    }
+
+    /// A worker has run `request` (and landed it): its times, for the
+    /// spike lines.
+    pub(crate) fn ran(trace: Trace, request: &Request) -> Option<StorageRun> {
+        let (taken, queued) = trace.0?;
+        boundary(None);
+        NOW.set((None, None));
+        let spent = SPENT.replace([0; SLOTS]);
+        let run = StorageRun {
+            queued,
+            ran: taken.elapsed().as_micros() as u64,
+            phases: spent.map(|ns| ns / 1000),
+            source: request.source_size,
+            destination: request.destination_size,
+            zlib: request.options & ZLIB != 0,
+            bc: ((request.options & BCPACK) >> 1) as u8,
+            memory: request.options & MEMORY_SOURCE != 0,
+        };
+        larp_gpu::stall::storage_ran(&run);
+        Some(run)
+    }
+
+    pub(crate) fn finished(_: &Request, _: Served) {}
+    /// A status entry submitted at `submitted`, with `ahead` reads before it
+    /// on its queue then, is written at the end of `by`.
+    pub(crate) fn status_written(submitted: Stamp, ahead: u32, by: Option<&StorageRun>) {
         if let Some(at) = submitted.0 {
-            larp_gpu::stall::storage(true, at.elapsed().as_micros() as u64);
+            let us = at.elapsed().as_micros() as u64;
+            larp_gpu::stall::storage(true, us);
+            larp_gpu::stall::storage_released(us, ahead, by);
         }
     }
     pub(crate) fn depth(_: usize) {}
@@ -153,9 +239,21 @@ mod on {
     }
 
     /// A worker takes a request submitted at `queued`.
-    pub(crate) fn started(queued: Stamp) {
+    pub(crate) fn started(queued: Stamp) -> Trace {
         push(&QUEUE_US, queued.0.elapsed().as_micros());
         SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
+        Trace
+    }
+
+    /// (The spike lines' request times are the release build's.)
+    pub(crate) struct Trace;
+
+    pub(crate) fn landing<T>(_: &Trace, f: impl FnOnce() -> T) -> T {
+        f()
+    }
+
+    pub(crate) fn ran(_: Trace, _: &Request) -> Option<larp_gpu::stall::StorageRun> {
+        None
     }
 
     fn push(list: &Mutex<Vec<u32>>, us: u128) {
@@ -198,7 +296,7 @@ mod on {
         }
     }
 
-    pub(crate) fn status_written(submitted: Stamp) {
+    pub(crate) fn status_written(submitted: Stamp, _: u32, _: Option<&larp_gpu::stall::StorageRun>) {
         push(&STATUS_US, submitted.0.elapsed().as_micros());
     }
 

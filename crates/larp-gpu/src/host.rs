@@ -14940,9 +14940,16 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
+        // Under `LARP_SPIKE_MS`, a wait over 50 ms is said with its waiter:
+        // a hitch's long card wait named by what waited, not inferred.
+        let started = crate::stall::spikes_on().then(std::time::Instant::now);
         // SAFETY: an event of ours.
         unsafe { WaitForSingleObject(event, INFINITE) };
+        if let Some(ms) = started.map(|s| s.elapsed().as_secs_f64() * 1e3)
+            && ms > 50.0
+        {
+            tracing::warn!(what, "card wait: {ms:.1} ms");
+        }
     }
 }
 
