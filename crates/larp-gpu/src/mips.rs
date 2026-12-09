@@ -508,8 +508,30 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = match MIPS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) if crate::stall::spikes_on() => {
+            let at = std::time::Instant::now();
+            let g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+            LOCK_WAIT.set(LOCK_WAIT.get() + at.elapsed().as_micros() as u64);
+            g
+        }
+        Err(std::sync::TryLockError::WouldBlock) => MIPS.lock().unwrap_or_else(|e| e.into_inner()),
+    };
     f(g.get_or_insert_with(Mips::default))
+}
+
+thread_local! {
+    /// Under `LARP_SPIKE_MS`, this thread's waits for the mips lock found
+    /// held, microseconds ([`take_lock_wait`]).
+    static LOCK_WAIT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's waits for the mips lock since the last call
+/// (microseconds; counted only under `LARP_SPIKE_MS`).
+pub fn take_lock_wait() -> u64 {
+    LOCK_WAIT.replace(0)
 }
 
 /// Buffers registered and not landed: with none, a request's destination
