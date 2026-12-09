@@ -3670,8 +3670,25 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Places of a list's `held_lately`: all of them with
+/// `LARP_HELD_LATELY_WIDE` (the default), else the first
+/// [`HELD_LATELY_NARROW`] only, as before the switch.
+const HELD_LATELY: usize = 256;
+/// The places used with `LARP_HELD_LATELY_WIDE=0`.
+const HELD_LATELY_NARROW: usize = 8;
+
+/// The places of `held_lately` in use: fixed for the process.
+#[inline]
+fn lately_places() -> usize {
+    if crate::perf_flags::held_lately_wide() { HELD_LATELY } else { HELD_LATELY_NARROW }
+}
+
+/// The place in `held_lately` of the copy at `copy`, of `places` (a power
+/// of two). (A copy is its own line of memory at least: the bits above 6.)
+#[inline]
+fn lately_place(copy: usize, places: usize) -> usize {
+    (copy >> 6) & (places - 1)
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -8779,7 +8796,7 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
-                held_lately: Default::default(),
+                held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -12953,7 +12970,7 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             deferred.clear();
-            for held in &self.held_lately {
+            for held in &self.held_lately[..lately_places()] {
                 held.store(0, Ordering::Relaxed);
             }
         }
@@ -14182,8 +14199,7 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let lately = &self.held_lately[lately_place(copy, lately_places())];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
@@ -20822,5 +20838,106 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod held_lately_tests {
+    use super::{HELD_LATELY, HELD_LATELY_NARROW, lately_place};
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `HostList::hold_copy`'s rule, by itself: a copy found at its place
+    /// returns with no lock; otherwise the held set answers and the place
+    /// notes it. `clear` empties both (`HostList::clear`).
+    struct Model {
+        lately: Vec<AtomicUsize>,
+        places: usize,
+        held: HashSet<usize>,
+        locked: u64,
+    }
+    impl Model {
+        fn new(places: usize) -> Self {
+            Self { lately: (0..HELD_LATELY).map(|_| AtomicUsize::new(0)).collect(), places, held: HashSet::new(), locked: 0 }
+        }
+        fn hold(&mut self, copy: usize) -> bool {
+            let lately = &self.lately[lately_place(copy, self.places)];
+            if lately.load(Ordering::Relaxed) == copy {
+                // The rule's promise: a copy at its place is held.
+                assert!(self.held.contains(&copy), "a copy at its place must be held");
+                return false;
+            }
+            self.locked += 1;
+            let first = self.held.insert(copy);
+            lately.store(copy, Ordering::Relaxed);
+            first
+        }
+        fn clear(&mut self) {
+            self.held.clear();
+            for l in &self.lately[..self.places] {
+                l.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn sequence(seed: u64, n: usize, copies: usize) -> Vec<Option<usize>> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // A clear now and then (a list reset), else a copy (64-byte aligned addresses).
+                if x % 997 == 0 { None } else { Some(0x1_0000_0000 + (x as usize % copies) * 192) }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn places_are_in_range_and_narrow_matches_the_old_rule() {
+        for copy in (0..100_000usize).map(|i| 0x7ff0_0000_0000 + i * 64 * 37) {
+            assert!(lately_place(copy, HELD_LATELY) < HELD_LATELY);
+            assert_eq!(lately_place(copy, HELD_LATELY_NARROW), (copy >> 6) % 8);
+        }
+    }
+
+    #[test]
+    fn wide_and_narrow_give_the_same_first_holds() {
+        for seed in 1..20u64 {
+            let s = sequence(seed, 50_000, 300);
+            let (mut wide, mut narrow) = (Model::new(HELD_LATELY), Model::new(HELD_LATELY_NARROW));
+            for step in &s {
+                match *step {
+                    Some(copy) => assert_eq!(wide.hold(copy), narrow.hold(copy)),
+                    None => {
+                        wide.clear();
+                        narrow.clear();
+                    }
+                }
+            }
+            assert!(wide.locked <= narrow.locked);
+        }
+    }
+
+    /// Micro-timing (ignored): the share of holds that take the lock, and
+    /// the time per hold of the rule, for a table-like pattern: per draw ten
+    /// copies of a few hundred a list holds, the same ones draw after draw.
+    #[test]
+    #[ignore]
+    fn locked_share_wide_vs_narrow() {
+        let s = sequence(7, 2_000_000, 200);
+        for (name, places) in [("narrow 8", HELD_LATELY_NARROW), ("wide 256", HELD_LATELY)] {
+            let mut m = Model::new(places);
+            let t = std::time::Instant::now();
+            for step in &s {
+                match *step {
+                    Some(copy) => {
+                        std::hint::black_box(m.hold(copy));
+                    }
+                    None => m.clear(),
+                }
+            }
+            println!("{name}: {:.1}% of holds took the lock, {:.1} ns a hold", 100.0 * m.locked as f64 / s.len() as f64, t.elapsed().as_nanos() as f64 / s.len() as f64);
+        }
     }
 }

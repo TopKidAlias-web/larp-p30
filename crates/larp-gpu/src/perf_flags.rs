@@ -23,6 +23,15 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// `LARP_HELD_LATELY_WIDE` (default on): a host list notes the copies it
+/// holds at 256 places, not 8, so a copy asked again takes the list's lock
+/// and its map less often (`HostList::hold_copy`). `=0` restores the 8.
+#[inline]
+pub(crate) fn held_lately_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_HELD_LATELY_WIDE", "list copies held noted at 256 places")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
