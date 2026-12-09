@@ -1623,6 +1623,7 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
+            crate::scenario::pad(state.buttons, state.left_trigger);
             true
         }
         _ => false,

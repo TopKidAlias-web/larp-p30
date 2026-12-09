@@ -165,6 +165,7 @@ pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
         CAM_DX.fetch_add(dx, Ordering::Relaxed);
         CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        crate::scenario::camera_yaw(dx as f32 * *CAMERA_SENS);
     }
 }
 
