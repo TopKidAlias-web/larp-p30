@@ -208,3 +208,25 @@ mod tests {
         }
     }
 }
+
+/// `LARP_HEAP_REFRESH_BATCH` (default on): the heap pass asks its copies'
+/// refreshes of the list under one take of the list's lock
+/// (`HostList::refresh_batch`), in the same order and with the same holds,
+/// notes and deferred refreshes as one `Shadow::refresh` each. `=0` asks
+/// them one by one as before.
+#[inline]
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) fn heap_refresh_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_HEAP_REFRESH_BATCH", "heap pass: copies' refreshes asked under one list lock")
+}
+
+/// `LARP_SPAN_BOUNDS` (default on): the heap pass's per-copy spans keep
+/// their lowest beginning and highest end as views are put and taken, so a
+/// pass reads them without walking each span's two B-trees (the same values
+/// as their first and last keys). `=0` reads the trees as before.
+#[inline]
+pub(crate) fn span_bounds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_SPAN_BOUNDS", "heap pass: copies' spans keep their bounds")
+}

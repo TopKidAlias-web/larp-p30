@@ -13744,6 +13744,17 @@ impl HostList {
         ask: Ask,
     ) {
         let mut deferred = self.deferred();
+        Self::defer_refresh_locked(&mut deferred, shadow, address, len, ask);
+    }
+
+    /// [`HostList::defer_refresh`] with the list's lock over `deferred` held.
+    fn defer_refresh_locked(
+        deferred: &mut Deferred,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+        ask: Ask,
+    ) {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred.push_step(Step::Refresh(shadow.clone(), address, len, ask));
@@ -13751,6 +13762,34 @@ impl HostList {
             // range, as the submission's walk of the steps would.
             if crate::perf_flags::ask_spans_at_record() {
                 widen_span(&mut deferred.refresh_spans, shadow, address, address + len);
+            }
+        }
+    }
+
+    /// The heap pass's refreshes of the copies its views read
+    /// (`crate::draw`'s `heap_buffers`), each as [`crate::shadow::Shadow::refresh`]
+    /// would ask it, in order, under one take of the list's lock instead of
+    /// one or two per copy (`LARP_HEAP_REFRESH_BATCH`): a frame's pass asks
+    /// some 6,400 copies of one list. The same holds, open-lock notes and
+    /// deferred refreshes are made in the same order; the lately-held places
+    /// are read and written as [`HostList::hold_copy`] does.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn refresh_batch<'a>(&self, items: impl IntoIterator<Item = crate::shadow::Batched<'a>>) {
+        let places = lately_places();
+        let mut deferred = self.deferred();
+        for item in items {
+            match item {
+                crate::shadow::Batched::Held(shadow, object) => {
+                    self.hold_copy_locked(&mut deferred, shadow, places);
+                    if let Some(object) = object
+                        && object.lock_open()
+                    {
+                        Self::note_open_use_locked(&mut deferred, object);
+                    }
+                }
+                crate::shadow::Batched::Refresh(shadow, address, len, ask) => {
+                    Self::defer_refresh_locked(&mut deferred, shadow, address, len, ask);
+                }
             }
         }
     }
@@ -14150,13 +14189,22 @@ impl HostList {
     /// Whether this was the list's first such use of it.
     pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
         let mut d = self.deferred();
+        if !Self::note_open_use_locked(&mut d, object) {
+            return false;
+        }
+        drop(d);
+        #[cfg(feature = "diagnostics")]
+        crate::bufobj::used_open(object);
+        true
+    }
+
+    /// [`HostList::note_open_use`]'s note, with the list's lock over
+    /// `deferred` held (no diagnostics).
+    fn note_open_use_locked(d: &mut Deferred, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
         if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
             return false;
         }
         d.open_uses.push(object.clone());
-        drop(d);
-        #[cfg(feature = "diagnostics")]
-        crate::bufobj::used_open(object);
         true
     }
 
@@ -14204,15 +14252,7 @@ impl HostList {
             false
         } else {
             let mut deferred = self.deferred();
-            let first = match deferred.copies_held.entry(copy) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(shadow.clone());
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(_) => false,
-            };
-            lately.store(copy, Ordering::Relaxed);
-            first
+            Self::hold_copy_entry(&mut deferred, shadow, copy, lately)
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -14220,6 +14260,38 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// [`HostList::hold_copy`]'s map entry and lately-held place, with the
+    /// list's lock over `deferred` held.
+    fn hold_copy_entry(
+        deferred: &mut Deferred,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        copy: usize,
+        lately: &std::sync::atomic::AtomicUsize,
+    ) -> bool {
+        let first = match deferred.copies_held.entry(copy) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(shadow.clone());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        };
+        lately.store(copy, Ordering::Relaxed);
+        first
+    }
+
+    /// [`HostList::hold_copy`] with the list's lock over `deferred` held
+    /// (`places`: [`lately_places`]; no diagnostics). Whether this was the
+    /// list's first hold of it.
+    #[cfg(not(feature = "diagnostics"))]
+    fn hold_copy_locked(&self, deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, places: usize) -> bool {
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let lately = &self.held_lately[lately_place(copy, places)];
+        if lately.load(Ordering::Relaxed) == copy {
+            return false;
+        }
+        Self::hold_copy_entry(deferred, shadow, copy, lately)
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
@@ -20283,6 +20355,77 @@ mod initialized_host_tests {
         assert!(cell.get().is_none());
         cell.set(Some(7)).expect("set test host");
         assert_eq!(initialized(&cell), Some(&7));
+    }
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+mod refresh_batch_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// What a list keeps of the asks: held copies, lately places, deferred
+    /// refreshes in order, refreshed keys and the widened spans.
+    fn state(list: &HostList) -> (Vec<usize>, Vec<usize>, Vec<(usize, usize, usize)>, Vec<(usize, usize, usize)>, Vec<(usize, usize, usize)>) {
+        let d = list.deferred();
+        let mut held: Vec<usize> = d.copies_held.keys().copied().collect();
+        held.sort_unstable();
+        let lately = list.held_lately.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+        let steps = d
+            .copies
+            .iter()
+            .filter_map(|s| match s {
+                Step::Refresh(shadow, address, len, _) => Some((Arc::as_ptr(shadow) as usize, *address, *len)),
+                _ => None,
+            })
+            .collect();
+        let mut refreshed: Vec<_> = d.refreshed.iter().copied().collect();
+        refreshed.sort_unstable();
+        let mut spans: Vec<_> = d.refresh_spans.iter().map(|(&k, v)| (k, v.1, v.2)).collect();
+        spans.sort_unstable();
+        (held, lately, steps, refreshed, spans)
+    }
+
+    /// `HostList::refresh_batch` leaves a list as one `Shadow::refresh` per
+    /// copy, in order, does: the same holds (first and again), lately-held
+    /// places, deferred refreshes in the same order, and spans.
+    #[test]
+    fn a_batch_is_the_refreshes_one_by_one() {
+        let (one, _) = pix_test_support::mock_host_list();
+        let (batch, _) = pix_test_support::mock_host_list();
+        // A stand-in buffer: the mock list's COM object (only AddRef/Release
+        // are called on it).
+        // SAFETY: both are COM interface pointers of the same size; the mock
+        // object answers AddRef and Release.
+        let buffer: ID3D12Resource = unsafe { std::mem::transmute(one.list.clone()) };
+        let copies: Vec<Arc<crate::shadow::Shadow>> = (0..40)
+            .map(|i| {
+                Arc::new(crate::shadow::Shadow::for_test(buffer.clone(), 0x1000_0000 + i * 0x10_0000, 0x8_0000, i % 3 != 0))
+            })
+            .collect();
+        // Asks with repeats (held again, refreshed again, another range).
+        let mut asks = Vec::new();
+        for round in 0..3u64 {
+            for (i, c) in copies.iter().enumerate() {
+                let i = i as u64;
+                let at = 0x1000_0000 + i * 0x10_0000 + (i * 0x40 + round * 0x1000) % 0x4_0000;
+                let len = if round == 2 { 0x10_0000 } else { 0x200 + i * 8 };
+                asks.push((c.clone(), at, len));
+            }
+        }
+        for (c, at, len) in &asks {
+            c.refresh(&one, *at, *len, Ask::sized(Who::HeapViews, *len));
+        }
+        batch.refresh_batch(asks.iter().map(|(c, at, len)| c.batched(*at, *len, Ask::sized(Who::HeapViews, *len))));
+        let (a, b) = (state(&one), state(&batch));
+        assert!(!a.0.is_empty() && !a.2.is_empty());
+        assert_eq!(a, b);
+        // The copies' drops would hand the stand-in buffer to the reaper.
+        drop((one, batch));
+        for (c, _, _) in asks {
+            std::mem::forget(c);
+        }
+        copies.into_iter().for_each(std::mem::forget);
+        std::mem::forget(buffer);
     }
 }
 

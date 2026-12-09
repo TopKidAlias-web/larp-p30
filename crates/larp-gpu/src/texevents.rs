@@ -766,8 +766,10 @@ struct Registry {
     /// Title slots whose record a texture event wrote (device 0x230 through
     /// [`placed`]: the title's own view slot of the texture), with that
     /// record's key (`descriptor::record_key`). A record copied into a slot
-    /// is not the slot's own ([`hold`]).
-    written: BTreeMap<u64, u64>,
+    /// is not the slot's own ([`hold`]). Asked, written and removed by slot
+    /// only, never walked: hashed with `LARP_SLOTS_HASHED` as the maps above
+    /// (run L29's aim: `hold`'s B-tree look-up here, 0.08 ms a frame).
+    written: SlotMap<u64>,
     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
     /// Title slots whose host slot still shows a texture whose memory the
     /// title released ([`release`]): the view it was made from and the

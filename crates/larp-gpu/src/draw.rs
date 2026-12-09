@@ -1750,6 +1750,116 @@ struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+    /// `from`'s first key and `to`'s last, kept as views are put and taken
+    /// ([`Span::bounds`]; `LARP_SPAN_BOUNDS`).
+    low: u64,
+    high: u64,
+}
+
+impl Span {
+    /// The span its views cover: `from`'s first key to `to`'s last (None
+    /// while it has no view). With `LARP_SPAN_BOUNDS`, the kept bounds,
+    /// which are the same values.
+    fn bounds(&self) -> Option<(u64, u64)> {
+        if self.from.is_empty() {
+            return None;
+        }
+        if crate::perf_flags::span_bounds() {
+            return Some((self.low, self.high));
+        }
+        Some((*self.from.keys().next()?, *self.to.keys().next_back()?))
+    }
+
+    fn widened(&mut self, at: u64, end: u64) {
+        span_widened(&mut self.low, &mut self.high, at, end);
+    }
+
+    fn narrowed(&mut self, at: u64, end: u64) {
+        span_narrowed(&self.from, &self.to, &mut self.low, &mut self.high, at, end);
+    }
+}
+
+/// A span's kept bounds after `from`'s key `at` and `to`'s key `end` were
+/// added ([`Span`]).
+fn span_widened(low: &mut u64, high: &mut u64, at: u64, end: u64) {
+    *low = (*low).min(at);
+    *high = (*high).max(end);
+}
+
+/// A span's kept bounds after `from`'s key `at` or `to`'s key `end` may have
+/// gone: read again from the tree that lost the bound ([`Span`]).
+fn span_narrowed(
+    from: &std::collections::BTreeMap<u64, u32>,
+    to: &std::collections::BTreeMap<u64, u32>,
+    low: &mut u64,
+    high: &mut u64,
+    at: u64,
+    end: u64,
+) {
+    if at == *low && !from.contains_key(&at) {
+        *low = from.keys().next().copied().unwrap_or(u64::MAX);
+    }
+    if end == *high && !to.contains_key(&end) {
+        *high = to.keys().next_back().copied().unwrap_or(0);
+    }
+}
+
+#[cfg(test)]
+mod span_bounds_tests {
+    use super::{span_narrowed, span_widened};
+    use std::collections::BTreeMap;
+
+    /// The kept bounds equal the trees' first and last keys after any
+    /// sequence of `Picks::put`/`Picks::take` on one span (counted keys, as
+    /// there), including spans emptied and filled again.
+    #[test]
+    fn kept_bounds_are_the_trees_first_and_last_keys() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..200 {
+            let (mut from, mut to) = (BTreeMap::<u64, u32>::new(), BTreeMap::<u64, u32>::new());
+            let (mut low, mut high) = (u64::MAX, 0u64);
+            let mut views: Vec<(u64, u64)> = Vec::new();
+            let width = 4 + round % 60;
+            for _ in 0..2_000 {
+                if views.is_empty() || next(3) != 0 {
+                    // put
+                    let at = next(width) * 0x100;
+                    let end = at + (1 + next(width)) * 0x40;
+                    *from.entry(at).or_default() += 1;
+                    *to.entry(end).or_default() += 1;
+                    span_widened(&mut low, &mut high, at, end);
+                    views.push((at, end));
+                } else {
+                    // take
+                    let (at, end) = views.swap_remove(next(views.len() as u64) as usize);
+                    for (ends, k) in [(&mut from, at), (&mut to, end)] {
+                        if let Some(n) = ends.get_mut(&k) {
+                            *n -= 1;
+                            if *n == 0 {
+                                ends.remove(&k);
+                            }
+                        }
+                    }
+                    span_narrowed(&from, &to, &mut low, &mut high, at, end);
+                }
+                if from.is_empty() {
+                    // `Picks::take` drops an emptied span; `put` makes a new one.
+                    assert!(to.is_empty());
+                    low = u64::MAX;
+                    high = 0;
+                    continue;
+                }
+                assert_eq!(low, *from.keys().next().unwrap());
+                assert_eq!(high, *to.keys().next_back().unwrap());
+            }
+        }
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -1796,6 +1906,7 @@ impl Picks {
                         }
                     }
                 }
+                span.narrowed(*from, *to);
                 if span.from.is_empty() {
                     self.spans.remove(&key);
                 }
@@ -1821,9 +1932,12 @@ impl Picks {
                 shadow: shadow.clone(),
                 from: Default::default(),
                 to: Default::default(),
+                low: u64::MAX,
+                high: 0,
             });
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
+            span.widened(*from, *to);
             self.views += 1;
         }
         let watch = self.by_watch.entry(picked.watch).or_default();
@@ -4422,7 +4536,10 @@ impl State {
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
             .spans
             .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+            .filter_map(|span| {
+                let (from, to) = span.bounds()?;
+                Some((span.shadow.clone(), from, to))
+            })
             .collect();
         drop(kept);
         // Memory that is not write-watched is copied whole by every refresh.
@@ -4435,6 +4552,10 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
+        // `LARP_HEAP_REFRESH_BATCH`: the same asks, in the same order, under
+        // one take of the list's lock (`HostList::refresh_batch`).
+        #[cfg(not(feature = "diagnostics"))]
+        let mut batch = crate::perf_flags::heap_refresh_batch().then(|| Vec::with_capacity(spans.len()));
         for (shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
@@ -4449,7 +4570,16 @@ impl State {
                     }
                 }
             }
+            #[cfg(not(feature = "diagnostics"))]
+            if let Some(batch) = &mut batch {
+                batch.push(shadow.batched(*from, to - from, Ask::sized(Who::HeapViews, to - from)));
+                continue;
+            }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(batch) = batch {
+            list.refresh_batch(batch);
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);

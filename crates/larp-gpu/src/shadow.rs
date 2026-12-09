@@ -2079,6 +2079,21 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
+    /// What [`Shadow::refresh`] of `len` bytes at `address` asks of a list,
+    /// for [`crate::host::HostList::refresh_batch`]: a copy whose card buffer
+    /// is the layer's is only held (with the buffer object whose open write
+    /// lock a use notes, [`Shadow::owned_use`]); another is refreshed over
+    /// the bytes cut to the buffer. Without diagnostics only (their notes,
+    /// the fed heap's check and the kept regions, stay on `refresh`).
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn batched(self: &Arc<Self>, address: u64, len: u64, ask: crate::askwhy::Ask) -> Batched<'_> {
+        if self.owned {
+            return Batched::Held(self, self.uploaded.as_ref());
+        }
+        let len = len.min(self.start + self.len - address);
+        Batched::Refresh(self, address as usize, len as usize, ask)
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
     /// [`Shadow::refresh`] of `len` bytes at `address` in `list` would push
     /// nothing now: the list asked it since its refreshes were last emptied,
@@ -2206,6 +2221,16 @@ impl Shadow {
             held: Default::default(),
             slab: None,
         }
+    }
+
+    /// A copy for unit tests: `buffer` is never read; `owned` as
+    /// [`Shadow::only_held`]. Tests leak it (its drop hands the buffer to
+    /// the reaper).
+    #[cfg(test)]
+    pub(crate) fn for_test(buffer: ID3D12Resource, start: u64, len: u64, owned: bool) -> Shadow {
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), 0, start, len);
+        shadow.owned = owned;
+        shadow
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):
@@ -5467,4 +5492,15 @@ mod grid_start_tests {
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
     }
+}
+
+/// One copy's ask in [`crate::host::HostList::refresh_batch`]
+/// ([`Shadow::batched`]).
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(crate) enum Batched<'a> {
+    /// A copy whose card buffer is the layer's: held; with its buffer
+    /// object, whose open write lock the use notes.
+    Held(&'a Arc<Shadow>, Option<&'a Arc<crate::bufobj::Object>>),
+    /// A deferred refresh of `len` bytes at `address`.
+    Refresh(&'a Arc<Shadow>, usize, usize, crate::askwhy::Ask),
 }
