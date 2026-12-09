@@ -584,7 +584,67 @@ fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
     if masks.len() < CONSOLE_PROCESSORS {
         return Err(NoCores::Few(masks.len()));
     }
-    Ok(std::array::from_fn(|k| masks[k]))
+    let cores: [u64; CONSOLE_PROCESSORS] = std::array::from_fn(|k| masks[k]);
+    if recording_cache()
+        && let Some(better) = better()
+    {
+        let moved = recording_first(cores, better);
+        if moved != cores {
+            tracing::info!(
+                "thread placement: LARP_CORES_RECORDING_CACHE: console processors {RECORDING}-{} (the title's list \
+                 recording threads) on the host's cores with the larger cache first",
+                CONSOLE_PROCESSORS - 1
+            );
+        }
+        return Ok(moved);
+    }
+    Ok(cores)
+}
+
+/// The first console processor of those the title's list-recording threads
+/// are placed on (8 to 13).
+const RECORDING: usize = 8;
+
+/// `LARP_CORES_RECORDING_CACHE` (on unless `0`/`off`), under `LARP_CORES=title`:
+/// the console processors the title's list-recording threads run on are the
+/// host's cores under the larger L3 cache.
+///
+/// L22's capture (4 s, 9950X3D: processors 0-15 under the 96 MB L3, 16-31
+/// under 32 MB): the eight threads recording lists (`draw::State::bind`,
+/// `list::with_state`) ran 0% of their 16,289 samples on the larger cache,
+/// the title's other threads 59%: console processors 8-13 are the host's
+/// cores 8-13, all on the second die. L20's wake chain put those threads in
+/// front of 40% of the card's idle waiting for the CPU. Same CPU, same
+/// split (recording threads on the larger cache, the others beside them):
+/// pasamert24/larp `pr-cores-split` 2cbf5e7, issue #3712, 20.6 -> 18.1 ms a
+/// frame at 7.5-10k draws.
+fn recording_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_CORES_RECORDING_CACHE").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Ok("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// `cores` (one host core per console processor, in the host's order) with
+/// the console processors from [`RECORDING`] on the first cores whose
+/// processors are all in `better`, and the others on the rest in order.
+/// Unchanged where `better` holds too few of them, or all of them.
+fn recording_first(cores: [u64; CONSOLE_PROCESSORS], better: u64) -> [u64; CONSOLE_PROCESSORS] {
+    let want = CONSOLE_PROCESSORS - RECORDING;
+    let (big, rest): (Vec<u64>, Vec<u64>) = cores.iter().partition(|&&core| core & better == core);
+    if big.len() < want || big.len() == CONSOLE_PROCESSORS {
+        return cores;
+    }
+    let mut order = big[..want].to_vec();
+    let others: Vec<u64> = big[want..].iter().chain(rest.iter()).copied().collect();
+    let mut out = cores;
+    for (k, slot) in out.iter_mut().enumerate() {
+        *slot = if k >= RECORDING { order.remove(0) } else { others[k] };
+    }
+    out
 }
 
 /// The processors of `mask` as text: "8-12", "0-7, 13".
@@ -702,7 +762,30 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, apart_from, largest_cache_mask, parse_mode, slowest_of};
+    use super::{CONSOLE_PROCESSORS, Mode, apart_from, largest_cache_mask, parse_mode, recording_first, slowest_of};
+
+    #[test]
+    fn recording_processors_go_to_the_larger_cache() {
+        // A 9950X3D: cores of two processors each, 0-15 under the larger L3.
+        let cores: [u64; CONSOLE_PROCESSORS] = std::array::from_fn(|k| 0b11 << (2 * k));
+        let moved = recording_first(cores, 0xffff);
+        for k in 8..CONSOLE_PROCESSORS {
+            assert_eq!(moved[k] & 0xffff, moved[k], "console {k} on the larger cache");
+        }
+        // Every core used once.
+        let mut all: Vec<u64> = moved.to_vec();
+        all.sort_unstable();
+        let mut want: Vec<u64> = cores.to_vec();
+        want.sort_unstable();
+        assert_eq!(all, want);
+        assert_eq!(moved[8], cores[0]);
+        assert_eq!(moved[0], cores[6]);
+        assert_eq!(moved[2], cores[8]);
+        // No larger cache, or too little of it: as it was.
+        assert_eq!(recording_first(cores, u64::MAX), cores);
+        assert_eq!(recording_first(cores, 0b1111), cores);
+    }
+
     use std::ffi::OsStr;
 
     #[test]
