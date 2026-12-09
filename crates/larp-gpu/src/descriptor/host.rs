@@ -1368,6 +1368,21 @@ impl HostHeap {
         {
             return;
         }
+        // A buffer view in a slot that holds one already (its bit set): the
+        // set has the slot, and its insert would find it (`buffer_set_skips`).
+        if stride.is_some()
+            && crate::perf_flags::note_buffer_bit()
+            && self
+                .is_buffer
+                .get(word)
+                .is_some_and(|w| buffer_set_skips(true, w.load(std::sync::atomic::Ordering::Relaxed) & bit != 0))
+        {
+            self.changed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(index);
+            return;
+        }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             if let Some(w) = self.is_buffer.get(word) {
@@ -1487,7 +1502,14 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if crate::perf_flags::keep_same() && keeps_same(kept.as_ref(), resource.as_ref()) {
+                // The slot's reference stays; `resource`, a reference to the
+                // same resource, is dropped here.
+                return;
+            }
+            let old = std::mem::replace(&mut *kept, resource);
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -4251,9 +4273,167 @@ fn give_back<T>(
     old
 }
 
+/// Whether [`HostHeap::note_buffer`] leaves the set of buffer slots as it
+/// is without its lock: a buffer view (`buffer_view`) in a slot whose bit
+/// says it holds one already. The bit and the set change together, under the
+/// set's lock, and a slot's changes are under its making lock, so a set bit
+/// read there means the slot is in the set.
+fn buffer_set_skips(buffer_view: bool, bit_set: bool) -> bool {
+    buffer_view && bit_set
+}
+
+/// Whether a slot that keeps `kept` and is made again of `new` keeps its
+/// reference ([`HostHeap::keep`] under `LARP_KEEP_SAME`): both name the same
+/// resource. A slot keeping nothing, or made of nothing, changes.
+fn keeps_same(kept: Option<&ID3D12Resource>, new: Option<&ID3D12Resource>) -> bool {
+    use windows::core::Interface;
+    matches!((kept, new), (Some(k), Some(n)) if k.as_raw() == n.as_raw())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `note_buffer`'s set of buffer slots, bits and changed slots, made the
+    /// old way (the set's lock and insert or remove every time) and with
+    /// `LARP_NOTE_BUFFER_BIT`'s skip, over random makings of random slots
+    /// with buffer views, other views and none: the same after every one.
+    #[test]
+    fn a_buffer_slot_made_again_skips_its_set_and_ends_as_before() {
+        use std::collections::{BTreeSet, HashSet};
+        struct Model {
+            set: BTreeSet<u32>,
+            bits: Vec<u64>,
+            changed: HashSet<u32>,
+            set_inserts: u64,
+        }
+        fn note(m: &mut Model, index: u32, buffer: bool, any_view: bool, skip: bool) {
+            let (word, bit) = ((index >> 6) as usize, 1u64 << (index & 63));
+            // (The fast path for no buffer view and a clear bit, as in note_buffer.)
+            if !buffer && m.bits[word] & bit == 0 {
+                let _ = any_view;
+                return;
+            }
+            if skip && buffer_set_skips(buffer, m.bits[word] & bit != 0) {
+                m.changed.insert(index);
+                return;
+            }
+            let was = if buffer {
+                m.bits[word] |= bit;
+                m.set_inserts += 1;
+                m.set.insert(index);
+                true
+            } else {
+                m.bits[word] &= !bit;
+                m.set.remove(&index)
+            };
+            if was {
+                m.changed.insert(index);
+            }
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let new = || Model { set: BTreeSet::new(), bits: vec![0; 64], changed: HashSet::new(), set_inserts: 0 };
+        let (mut old, mut fast) = (new(), new());
+        for step in 0..200_000 {
+            let r = next();
+            let index = (r % 4096) as u32;
+            let buffer = (r >> 20) % 3 == 0;
+            let any_view = (r >> 24) % 2 == 0;
+            note(&mut old, index, buffer, any_view, false);
+            note(&mut fast, index, buffer, any_view, true);
+            assert_eq!(old.set, fast.set, "step {step}");
+            assert_eq!(old.bits, fast.bits, "step {step}");
+            // The changed slots are taken now and then (`buffer_changes`).
+            if r >> 40 & 0xff == 0 {
+                assert_eq!(std::mem::take(&mut old.changed), std::mem::take(&mut fast.changed), "step {step}");
+            }
+            // The bit is set exactly for the slots in the set.
+            let w = (index >> 6) as usize;
+            assert_eq!(fast.bits[w] & 1 << (index & 63) != 0, fast.set.contains(&index));
+        }
+        assert_eq!(old.changed, fast.changed);
+        assert!(fast.set_inserts < old.set_inserts);
+    }
+
+    /// `LARP_KEEP_SAME`: only a slot keeping a resource and made again of
+    /// that same resource keeps its reference; nothing, another resource or
+    /// none made from a kept one changes.
+    #[test]
+    fn a_slot_keeps_its_reference_only_for_the_same_resource() {
+        // SAFETY: plain D3D12 calls on objects made here.
+        let (a, b) = unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return; // no D3D12 device here
+            }
+            let device = device.expect("a device");
+            let buffer = || {
+                let mut r: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut r,
+                    )
+                    .expect("a buffer");
+                r.expect("a buffer")
+            };
+            (buffer(), buffer())
+        };
+        let a2 = a.clone();
+        assert!(keeps_same(Some(&a), Some(&a2)));
+        assert!(!keeps_same(Some(&a), Some(&b)));
+        assert!(!keeps_same(None, Some(&a)));
+        assert!(!keeps_same(Some(&a), None));
+        assert!(!keeps_same(None, None));
+    }
+
+    /// Timing (ignored): a buffer slot made again, the set's lock and insert
+    /// against the bit read. `cargo test --release -p larp-gpu --lib
+    /// buffer_set_skip_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn buffer_set_skip_time() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let set = std::sync::Mutex::new((0..60_000u32).map(|i| i * 17).collect::<std::collections::BTreeSet<u32>>());
+        let bits: Vec<AtomicU64> = (0..(60_000 * 17 / 64 + 1)).map(|_| AtomicU64::new(0)).collect();
+        for i in 0..60_000u32 {
+            let x = i * 17;
+            bits[(x >> 6) as usize].fetch_or(1 << (x & 63), Relaxed);
+        }
+        let n = 2_000_000u32;
+        let t = std::time::Instant::now();
+        for k in 0..n {
+            let x = (k.wrapping_mul(2_654_435_761) % 60_000) * 17;
+            std::hint::black_box(set.lock().unwrap().insert(x));
+        }
+        let locked = t.elapsed().as_nanos() as f64 / f64::from(n);
+        let t = std::time::Instant::now();
+        for k in 0..n {
+            let x = (k.wrapping_mul(2_654_435_761) % 60_000) * 17;
+            std::hint::black_box(buffer_set_skips(true, bits[(x >> 6) as usize].load(Relaxed) & 1 << (x & 63) != 0));
+        }
+        let skipped = t.elapsed().as_nanos() as f64 / f64::from(n);
+        println!("buffer slot made again: set lock + insert {locked:.1} ns, bit read {skipped:.1} ns");
+    }
 
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {

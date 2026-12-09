@@ -23,6 +23,29 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// `LARP_NOTE_BUFFER_BIT` (default on): a title slot made again with a
+/// buffer view while its bit in `is_buffer` already says it holds one skips
+/// the lock over the set of buffer slots and the set's insert, which would
+/// find it there (the bit and the set change together, under that lock,
+/// and every change of a slot's is under the slot's making lock). The slot
+/// is still noted changed. `=0` takes the lock and inserts as before.
+#[inline]
+pub(crate) fn note_buffer_bit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_NOTE_BUFFER_BIT", "buffer slots made again skip the set they are in")
+}
+
+/// `LARP_KEEP_SAME` (default on): a title slot made again of the resource
+/// it already keeps leaves its reference as it is, as `keep_shown` does,
+/// instead of swapping in a new reference to the same resource and retiring
+/// the old one: the resource stays referenced by the slot throughout either
+/// way. `=0` swaps and retires as before.
+#[inline]
+pub(crate) fn keep_same() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_KEEP_SAME", "slots made again of the resource they keep keep their reference")
+}
+
 /// `LARP_HELD_LATELY_WIDE` (default on): a host list notes the copies it
 /// holds at 256 places, not 8, so a copy asked again takes the list's lock
 /// and its map less often (`HostList::hold_copy`). `=0` restores the 8.
