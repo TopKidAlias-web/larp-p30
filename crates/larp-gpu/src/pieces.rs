@@ -886,6 +886,37 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
+/// `LARP_PIECES_READ_IN_PLACE` (off unless set to `1`; one change a run):
+/// a piece's system copy
+/// lies in the streamed arena (`crate::pager`), whose pages only the layer
+/// commits (read-write) and decommits, and on which the title has no call
+/// that changes a protection (no guard page there). So it is read in place
+/// with the copy that fails instead of faulting
+/// (`crate::safecopy::copy_known`, as the rectangle expansion already reads
+/// a piece's system copy): a page decommitted meanwhile sends it to the
+/// kernel's read, exactly the read it had before, which fails there as it
+/// did. Bytes read are the same either way. Run L29's aim and flicks: the
+/// kernel read (`ReadProcessMemory`) 1.3 ms a frame on the title's thread
+/// that makes buffers (31380).
+fn pieces_read_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_opt_in(&ON, "LARP_PIECES_READ_IN_PLACE", "pieces: system copies read in place")
+}
+
+/// Reads `into.len()` bytes of a piece's system copy at `system`; false if a
+/// page of it could not be read (as [`crate::host::read_title`]).
+fn read_system(system: usize, into: &mut [u8]) -> bool {
+    if pieces_read_in_place()
+        && crate::pager::in_arena(system, into.len())
+        && crate::safecopy::copy_known(system as *const u8, into.as_mut_ptr(), into.len())
+    {
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read_any(system, into.len());
+        return true;
+    }
+    crate::host::read_title(system as *const u8, into)
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then.
@@ -903,7 +934,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    if !read_system(system, into) {
         add(UNREADABLE, 1);
     }
     let mut g = state();
@@ -1765,5 +1796,90 @@ mod fit_tests {
             tp.as_secs_f64() * 1e6 / f64::from(cuts),
             tf.as_secs_f64() * 1e6 / f64::from(cuts)
         );
+    }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+mod read_in_place_tests {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    fn kernel(src: *const u8, dst: &mut [u8]) -> bool {
+        let mut done = 0;
+        // SAFETY: `dst` is ours; the kernel checks the source.
+        unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.as_mut_ptr().cast(), dst.len(), &mut done) != 0 }
+    }
+
+    /// Memory as the arena has it (reserved; committed read-write by the
+    /// layer, some read-only by the guards, some decommitted): the copy in
+    /// place gives the kernel's bytes where the kernel reads, and fails
+    /// where the kernel fails.
+    #[test]
+    fn in_place_matches_the_kernel_read() {
+        const PAGE: usize = 64 << 10;
+        // SAFETY: a reservation of our own, released at the end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        unsafe {
+            assert!(!VirtualAlloc(base as *const _, 6 * PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            for i in 0..6 * PAGE {
+                *((base + i) as *mut u8) = (i * 7 + i / 4093) as u8;
+            }
+            let mut old = 0;
+            assert!(VirtualProtect((base + 2 * PAGE) as *const _, PAGE, PAGE_READONLY, &mut old) != 0);
+            assert!(VirtualFree((base + 4 * PAGE) as *mut _, PAGE, MEM_DECOMMIT) != 0);
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut both_ok, mut both_failed) = (0, 0);
+        for _ in 0..4000 {
+            let at = base + (next() as usize % (8 * PAGE));
+            let len = 1 + next() as usize % (96 << 10);
+            let len = len.min(base + 8 * PAGE - at);
+            let mut a = vec![0u8; len];
+            let mut b = vec![0u8; len];
+            let in_place = crate::safecopy::copy_known(at as *const u8, a.as_mut_ptr(), len);
+            let by_kernel = kernel(at as *const u8, &mut b);
+            assert_eq!(in_place, by_kernel, "at {:#x} len {len}", at - base);
+            if in_place {
+                assert_eq!(a, b);
+                both_ok += 1;
+            } else {
+                both_failed += 1;
+            }
+        }
+        assert!(both_ok > 100 && both_failed > 100, "{both_ok} {both_failed}");
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Timing of the two reads of a piece-sized range (run with --ignored).
+    #[test]
+    #[ignore]
+    fn in_place_time() {
+        const LEN: usize = 16 << 10;
+        let src = vec![7u8; 64 << 20];
+        let mut dst = vec![0u8; LEN];
+        let n = 40_000;
+        let offs: Vec<usize> = (0..n).map(|i| (i * 1_664_525 + 1013) % (src.len() - LEN)).collect();
+        let t = std::time::Instant::now();
+        for &o in &offs {
+            assert!(kernel(src[o..].as_ptr(), &mut dst));
+        }
+        let k = t.elapsed().as_nanos() as f64 / n as f64;
+        let t = std::time::Instant::now();
+        for &o in &offs {
+            assert!(crate::safecopy::copy_known(src[o..].as_ptr(), dst.as_mut_ptr(), LEN));
+        }
+        let p = t.elapsed().as_nanos() as f64 / n as f64;
+        println!("16 KiB: kernel {k:.0} ns, in place {p:.0} ns");
     }
 }
