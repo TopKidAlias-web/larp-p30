@@ -249,7 +249,7 @@ struct Buffer {
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<Free>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -359,7 +359,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -455,7 +455,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| Free::new(UNITS));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -480,7 +480,7 @@ impl State {
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
+            if let Some(first) = free.take(n) {
                 found = Some((slot, first));
                 break;
             }
@@ -490,7 +490,7 @@ impl State {
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                (slot, free.take(n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -500,7 +500,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -624,7 +624,105 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
+/// `LARP_PIECES_FIT` (on unless `0`/`off`): a large buffer's free units keep,
+/// beside their runs, the longest run starting in each block of [`BLOCK`]
+/// units, so that a cut skips the blocks with no run long enough instead of
+/// walking every run before the first that fits. The run taken is the same:
+/// the first by address with room ([`take_units`] is the plain walk, kept for
+/// the off value and the equivalence tests). Run L29's aim and flicks: the
+/// walk 1.6 ms a frame on the title's thread that makes buffers (31380),
+/// from 0 standing, with 400–700 pieces made a frame.
+fn pieces_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PIECES_FIT", "pieces: free runs indexed by block")
+}
+
+/// Units per block of [`Free`]'s index.
+const BLOCK: u32 = 1 << 10;
+
+/// A large buffer's free units: first unit → units, apart; and, per block of
+/// [`BLOCK`] units, the longest run that starts in it (0 for none).
+struct Free {
+    runs: BTreeMap<u32, u32>,
+    most: Vec<u32>,
+    indexed: bool,
+}
+
+impl Free {
+    fn new(units: u32) -> Self {
+        Self::with(units, pieces_fit())
+    }
+
+    fn with(units: u32, indexed: bool) -> Self {
+        let mut f = Self { runs: BTreeMap::new(), most: if indexed { vec![0; units.div_ceil(BLOCK) as usize + 1] } else { Vec::new() }, indexed };
+        f.insert(0, units);
+        f
+    }
+
+    fn insert(&mut self, first: u32, n: u32) {
+        self.runs.insert(first, n);
+        if self.indexed {
+            let m = &mut self.most[(first / BLOCK) as usize];
+            *m = (*m).max(n);
+        }
+    }
+
+    fn remove(&mut self, first: u32) {
+        let Some(n) = self.runs.remove(&first) else { return };
+        if self.indexed {
+            let b = first / BLOCK;
+            if self.most[b as usize] == n {
+                let start = b * BLOCK;
+                self.most[b as usize] = self.runs.range(start..start.saturating_add(BLOCK)).map(|(_, &len)| len).max().unwrap_or(0);
+            }
+        }
+    }
+
+    /// `n` units from the first free run (by address) that has them.
+    fn take(&mut self, n: u32) -> Option<u32> {
+        let (first, len) = if self.indexed {
+            let mut found = None;
+            for (b, &most) in self.most.iter().enumerate() {
+                if most < n {
+                    continue;
+                }
+                let start = b as u32 * BLOCK;
+                if let Some((&first, &len)) = self.runs.range(start..start.saturating_add(BLOCK)).find(|&(_, &len)| len >= n) {
+                    found = Some((first, len));
+                    break;
+                }
+            }
+            found?
+        } else {
+            let (&first, &len) = self.runs.iter().find(|&(_, &len)| len >= n)?;
+            (first, len)
+        };
+        self.remove(first);
+        if len > n {
+            self.insert(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    /// Units `[first, first + n)` free again, joined with their neighbours.
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.runs.range(..first).next_back()
+            && a + len == first
+        {
+            self.remove(a);
+            first = a;
+            n += len;
+        }
+        if let Some(&len) = self.runs.get(&(first + n)) {
+            self.remove(first + n);
+            n += len;
+        }
+        self.insert(first, n);
+    }
+}
+
 /// `n` units from the first free run that has them.
+#[cfg(test)]
 fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
     free.remove(&first);
@@ -635,6 +733,7 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
+#[cfg(test)]
 fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
     if let Some((&a, &len)) = free.range(..first).next_back()
         && a + len == first
@@ -1548,5 +1647,123 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::{BLOCK, Free, UNITS, give, take_units};
+    use std::collections::BTreeMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn check(f: &Free) {
+        if !f.indexed {
+            return;
+        }
+        let mut most = vec![0u32; f.most.len()];
+        for (&a, &n) in &f.runs {
+            let m = &mut most[(a / BLOCK) as usize];
+            *m = (*m).max(n);
+        }
+        assert_eq!(most, f.most);
+    }
+
+    /// The indexed free list, the plain one and the old free functions take
+    /// the same units and keep the same runs, through cuts and gives that
+    /// fragment a buffer, then fill it up.
+    #[test]
+    fn indexed_takes_what_the_walk_takes() {
+        for seed in 1..=40u64 {
+            let mut rng = Rng(seed * 0x9E37_79B9_7F4A_7C15);
+            let mut old = BTreeMap::from([(0, UNITS)]);
+            let mut plain = Free::with(UNITS, false);
+            let mut fit = Free::with(UNITS, true);
+            let mut held: Vec<(u32, u32)> = Vec::new();
+            for step in 0..6000 {
+                let r = rng.next();
+                if held.is_empty() || r % 100 < 55 {
+                    let n = match r % 7 {
+                        0 => 0,
+                        1 | 2 => 1 + (rng.next() % 4) as u32,
+                        3 | 4 => 1 + (rng.next() % 64) as u32,
+                        5 => 1 + (rng.next() % 4096) as u32,
+                        _ => 1 + (rng.next() % 65536) as u32,
+                    };
+                    let a = take_units(&mut old, n);
+                    assert_eq!(a, plain.take(n), "seed {seed} step {step}");
+                    assert_eq!(a, fit.take(n), "seed {seed} step {step}");
+                    if let Some(a) = a
+                        && n > 0
+                    {
+                        held.push((a, n));
+                    }
+                } else {
+                    let (a, n) = held.swap_remove((rng.next() % held.len() as u64) as usize);
+                    give(&mut old, a, n);
+                    plain.give(a, n);
+                    fit.give(a, n);
+                }
+                assert_eq!(old, plain.runs);
+                assert_eq!(old, fit.runs);
+                if step % 97 == 0 {
+                    check(&fit);
+                }
+            }
+            check(&fit);
+            for (a, n) in held.drain(..) {
+                give(&mut old, a, n);
+                fit.give(a, n);
+            }
+            assert_eq!(fit.runs, BTreeMap::from([(0, UNITS)]));
+            assert_eq!(old, fit.runs);
+            check(&fit);
+        }
+    }
+
+    /// Micro-timing: a buffer fragmented into ~`RUNS` small runs at its
+    /// start with the room at its end; cuts of 64 units (16 KiB), the
+    /// plain walk against the index. Printed; `--nocapture` to see it.
+    #[test]
+    fn fit_timing() {
+        const RUNS: u32 = 20_000;
+        let make = |indexed| {
+            let mut f = Free::with(UNITS, indexed);
+            let mut held = Vec::new();
+            for _ in 0..RUNS * 2 {
+                held.push(f.take(2).unwrap());
+            }
+            for (i, a) in held.into_iter().enumerate() {
+                if i % 2 == 0 {
+                    f.give(a, 2);
+                }
+            }
+            f
+        };
+        let mut plain = make(false);
+        let mut fit = make(true);
+        assert_eq!(plain.runs, fit.runs);
+        let cuts = 2000;
+        let t = std::time::Instant::now();
+        let a: Vec<_> = (0..cuts).map(|_| plain.take(64)).collect();
+        let tp = t.elapsed();
+        let t = std::time::Instant::now();
+        let b: Vec<_> = (0..cuts).map(|_| fit.take(64)).collect();
+        let tf = t.elapsed();
+        assert_eq!(a, b);
+        println!(
+            "pieces fit, {} runs, {cuts} cuts of 64 units: walk {:.2} us a cut, index {:.3} us a cut",
+            plain.runs.len(),
+            tp.as_secs_f64() * 1e6 / f64::from(cuts),
+            tf.as_secs_f64() * 1e6 / f64::from(cuts)
+        );
     }
 }
