@@ -684,10 +684,67 @@ fn placed(mask: u64) -> Placed {
         return Placed::AsItIs;
     }
     match cores() {
-        Ok(cores) => Placed::Host(
+        Ok(cores) => Placed::Host(with_spare(
+            mask,
             (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
-        ),
+            spare_cores(),
+        )),
         Err(_) => Placed::Dropped,
+    }
+}
+
+/// `LARP_CORES_SPARE` (off unless set), under `LARP_CORES=title`: a thread
+/// the title places on two or more of console processors 0 to 7 (its job
+/// workers' group) may also run on the host's cores of the fastest kind
+/// that no console processor is given ([`spare_cores`]; on a 16-core host,
+/// the last two).
+///
+/// L29's aim-and-flick capture (9950X3D, 17 s): the title's eight job
+/// threads ran only on console processors 0-7 (host processors 12-27); each
+/// ran 16-20 ms a frame with the other hardware thread of its core busy for
+/// 24-66% of that time, two thirds of it with another job thread, while
+/// host processors 28-31 sat 79-84% idle. A placement only: no thread does
+/// other work, and every mask still holds every processor it held.
+fn spare_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_CORES_SPARE");
+        if on {
+            tracing::info!(
+                "thread placement: LARP_CORES_SPARE: the title's threads placed on two or more of console processors \
+                 0-7 may also run on the host's processors {}",
+                spare_cores().map(listed).unwrap_or_else(|| "(none)".into())
+            );
+        }
+        on
+    })
+}
+
+/// The processors of the host's cores of its fastest kind that no console
+/// processor is given, when [`spare_on`]; `None` otherwise or where there are
+/// none.
+fn spare_cores() -> Option<u64> {
+    static SPARE: OnceLock<Option<u64>> = OnceLock::new();
+    *SPARE.get_or_init(|| {
+        if !larp_core::switch::on("LARP_CORES_SPARE") {
+            return None;
+        }
+        let given = cores().as_ref().ok()?.iter().fold(0, |all, core| all | core);
+        let found = classed_cores().ok()?;
+        let fastest = found.iter().map(|core| core.0).max()?;
+        let spare = found.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1) & !given;
+        (spare != 0).then_some(spare)
+    })
+}
+
+/// The host processors for a title mask `console` already translated to
+/// `host`: with `spare` added where the mask names two or more of console
+/// processors 0 to [`RECORDING`] - 1 (the module's text at [`spare_on`]).
+fn with_spare(console: u64, host: u64, spare: Option<u64>) -> u64 {
+    let jobs = console & ((1u64 << RECORDING) - 1);
+    match spare {
+        Some(spare) if jobs.count_ones() >= 2 && spare_on() => host | spare,
+        _ => host,
     }
 }
 
@@ -762,7 +819,27 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, apart_from, largest_cache_mask, parse_mode, recording_first, slowest_of};
+    use super::{CONSOLE_PROCESSORS, Mode, apart_from, largest_cache_mask, parse_mode, recording_first, slowest_of, with_spare};
+
+    #[test]
+    fn spare_cores_join_only_masks_of_two_or_more_job_processors() {
+        // (Off unless LARP_CORES_SPARE is set: the test process sets it.)
+        // SAFETY: tests in this module do not read the variable elsewhere.
+        unsafe { std::env::set_var("LARP_CORES_SPARE", "1") };
+        let spare = Some(0xf000_0000u64);
+        // Two job processors: the spare cores join.
+        assert_eq!(with_spare(0b11, 0x000f_0000, spare), 0xf00f_0000);
+        // All of 0-7: joins; every processor it held is kept.
+        assert_eq!(with_spare(0xff, 0x0fff_f000, spare), 0xffff_f000);
+        // One job processor: unchanged.
+        assert_eq!(with_spare(0b100, 0x0003_0000, spare), 0x0003_0000);
+        // Recording processors only (8-13): unchanged.
+        assert_eq!(with_spare(0x3f00, 0x0000_0fff, spare), 0x0000_0fff);
+        // One job processor and recording ones: unchanged.
+        assert_eq!(with_spare(0x3f01, 0x0000_3fff, spare), 0x0000_3fff);
+        // No spare cores: unchanged.
+        assert_eq!(with_spare(0xff, 0x0fff_f000, None), 0x0fff_f000);
+    }
 
     #[test]
     fn recording_processors_go_to_the_larger_cache() {
