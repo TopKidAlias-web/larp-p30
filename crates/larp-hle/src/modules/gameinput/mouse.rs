@@ -2494,6 +2494,9 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
                 to = format_args!("{raw_hwnd:p}"),
                 "mouse: Raw Input retargeted to foreground window"
             );
+            // LARP_NO_HOTKEYS: the keyboard's registration follows.
+            #[cfg(not(test))]
+            crate::modules::hotkeys::follow(raw_hwnd);
             true
         }
         Err(()) => {

@@ -339,6 +339,19 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
+    // LARP_MOD_WINDOWS_QUIET (nothing otherwise): looks for the mod's wait.
+    super::modwait::poll();
+    // LARP_NO_HOTKEYS (nothing otherwise): hot keys blocked while active.
+    if message == wm::WM_ACTIVATE && wparam & 0xFFFF != wm::WA_INACTIVE as usize {
+        super::hotkeys::activated(hwnd);
+    }
+    if message == wm::WM_ACTIVATEAPP && wparam == 0 {
+        super::hotkeys::deactivated();
+    }
+    if message == wm::WM_INPUT && super::hotkeys::own_keyboard_input(hwnd, lparam) {
+        // SAFETY: the default handling of keyboard input nothing asked for.
+        return unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
     if let Some(note) = activation_note(message, wparam) {
         // Logged only: nothing else changes. Run L35 lost the foreground to
         // a desktop hot key for 11 s (no tearing then: shown 13.9/20.8/27.8

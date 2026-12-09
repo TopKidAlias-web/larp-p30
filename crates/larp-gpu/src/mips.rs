@@ -435,6 +435,9 @@ struct Memory {
     len: usize,
     /// Pages of the system's ([`Memory::zeroed_pages`]), not the heap's.
     pages: bool,
+    /// The pages' whole region when it came from or may go to the pool
+    /// ([`buffer_pool`]): its size class; 0 otherwise.
+    region: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -447,7 +450,7 @@ impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len, pages: false })
+        Arc::new(Memory { at, len, pages: false, region: 0 })
     }
 
     /// `len` zeroed bytes in pages the system commits zeroed: nothing is
@@ -458,10 +461,20 @@ impl Memory {
         #[cfg(windows)]
         if len >= PAGES_FROM {
             use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            // `LARP_DSTORAGE_BUFFER_POOL`: a region given back zeroed
+            // (`drop`), its pages already the process's: no first-touch
+            // faults in the storage workers' writes.
+            let region = if buffer_pool() { pool_class(len) } else { 0 };
+            if region != 0 {
+                if let Some(at) = pool_take(region) {
+                    return Arc::new(Memory { at, len, pages: true, region });
+                }
+            }
+            let size = if region != 0 { region } else { len };
             // SAFETY: a new private allocation, freed only by `drop`.
-            let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+            let at = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
             if !at.is_null() {
-                return Arc::new(Memory { at: at.cast(), len, pages: true });
+                return Arc::new(Memory { at: at.cast(), len, pages: true, region });
             }
         }
         Self::zeroed(len)
@@ -483,6 +496,17 @@ impl Drop for Memory {
         #[cfg(windows)]
         if self.pages {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // The last reference: every request into it has ended and its
+            // bytes have been read (or dropped). Writes stay within `len`
+            // (`destination`), so zeroing `len` bytes gives the region back
+            // as zeroed as the system's new pages.
+            if self.region != 0 && pool_room(self.region) {
+                // SAFETY: the region's first `len` bytes, ours alone now.
+                unsafe { std::ptr::write_bytes(self.at, 0, self.len) };
+                if pool_give(self.region, self.at) {
+                    return;
+                }
+            }
             // SAFETY: `zeroed_pages`' allocation, released only here.
             unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
             return;
@@ -848,6 +872,75 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// [`Memory::zeroed_pages`] takes system pages from this size on (below, a
 /// heap block's zeroing costs less than the calls).
 const PAGES_FROM: usize = 64 << 10;
+
+/// `LARP_DSTORAGE_BUFFER_POOL=1` (default off): the transient buffers'
+/// page regions are kept when freed, zeroed, and given to the next read of
+/// their size class instead of new pages (runs L34/L35: in a camera-turn
+/// burst the storage workers spent 66-89 ms a long frame in the first-touch
+/// zero faults of new pages, in their copies into these buffers).
+fn buffer_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_opt_in(&ON, "LARP_DSTORAGE_BUFFER_POOL", "mip reads: transient buffers' pages pooled, zeroed")
+}
+
+/// The pool's bound: bytes of regions kept, and the largest region kept.
+const POOL_BYTES: usize = 512 << 20;
+const POOL_REGION_MAX: usize = 64 << 20;
+
+/// A region's size class for `len`: `len` rounded up to a step of an
+/// eighth of its power of two (at least 64 KiB, the allocation granule),
+/// so a region serves lengths up to 12.5% shorter. 0: not pooled.
+fn pool_class(len: usize) -> usize {
+    if len == 0 || len > POOL_REGION_MAX {
+        return 0;
+    }
+    let step = (len.next_power_of_two() / 8).max(64 << 10);
+    let class = len.div_ceil(step) * step;
+    if class > POOL_REGION_MAX { 0 } else { class }
+}
+
+/// Zeroed regions by size class, and their bytes.
+struct Pool {
+    free: std::collections::HashMap<usize, Vec<usize>>,
+    bytes: usize,
+}
+
+static POOL: std::sync::Mutex<Option<Pool>> = std::sync::Mutex::new(None);
+
+fn with_pool<R>(f: impl FnOnce(&mut Pool) -> R) -> R {
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(|| Pool { free: std::collections::HashMap::new(), bytes: 0 }))
+}
+
+/// A zeroed region of `class` bytes from the pool.
+fn pool_take(class: usize) -> Option<*mut u8> {
+    with_pool(|p| {
+        let at = p.free.get_mut(&class)?.pop()?;
+        p.bytes -= class;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(class, "mip reads: a transient buffer reuses a pooled region (LARP_DSTORAGE_BUFFER_POOL)"));
+        Some(at as *mut u8)
+    })
+}
+
+/// Whether a region of `class` bytes would be kept (checked before zeroing
+/// it; [`pool_give`] checks again).
+fn pool_room(class: usize) -> bool {
+    with_pool(|p| p.bytes + class <= POOL_BYTES)
+}
+
+/// Keeps the zeroed region at `at`; false if the pool is full (the caller
+/// frees it).
+fn pool_give(class: usize, at: *mut u8) -> bool {
+    with_pool(|p| {
+        if p.bytes + class > POOL_BYTES {
+            return false;
+        }
+        p.bytes += class;
+        p.free.entry(class).or_default().push(at as usize);
+        true
+    })
+}
 
 /// `LARP_MIPS_PAGES` (on unless `0`/`off`): [`read_into`]'s buffers are made
 /// before the mips lock is taken, large ones of system pages
@@ -2903,6 +2996,42 @@ mod pages_tests {
     use super::{Memory, PAGES_FROM};
 
     #[test]
+    fn pool_classes_cover_their_lengths_within_an_eighth() {
+        use super::{POOL_REGION_MAX, pool_class};
+        assert_eq!(pool_class(0), 0);
+        assert_eq!(pool_class(POOL_REGION_MAX + 1), 0);
+        for len in [PAGES_FROM, PAGES_FROM + 1, 100_000, 1 << 20, (1 << 20) + 1, 3 << 20, (5 << 20) + 7, POOL_REGION_MAX] {
+            let c = pool_class(len);
+            assert!(c >= len && c % (64 << 10) == 0, "{len} -> {c}");
+            assert!(c - len <= (len.next_power_of_two() / 8).max(64 << 10), "{len} -> {c}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pooled_region_comes_back_zeroed() {
+        use super::{pool_class, pool_take};
+        use std::sync::Arc;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // A class no other test uses.
+        let len = (37 << 20) + 4321;
+        let class = pool_class(len);
+        // SAFETY: a new private allocation, given to `Memory`.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), class, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        let m = Arc::new(Memory { at, len, pages: true, region: class });
+        // SAFETY: `len` bytes of the region, held by `m`.
+        unsafe { std::slice::from_raw_parts_mut(m.at, len) }.fill(0xAB);
+        drop(m);
+        let again = pool_take(class).expect("the region was kept");
+        assert_eq!(again, at);
+        // SAFETY: the whole region, ours again.
+        let whole = unsafe { std::slice::from_raw_parts(again, class) };
+        assert!(whole.iter().all(|&b| b == 0), "stale bytes in a pooled region");
+        drop(Arc::new(Memory { at: again, len: class, pages: true, region: 0 }));
+    }
+
+    #[test]
     fn zeroed_pages_are_zeroes_written_and_read_back() {
         for len in [1usize, 4095, PAGES_FROM - 1, PAGES_FROM, PAGES_FROM + 1, 3 << 20, (8 << 20) + 123] {
             let m = Memory::zeroed_pages(len);
@@ -2933,7 +3062,7 @@ mod pages_tests {
                 // SAFETY: a non-zero layout; leaked by the test (`pages: true`
                 // would free it wrongly, so it is forgotten below).
                 let at = unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) };
-                std::sync::Arc::new(Memory { at, len, pages: false })
+                std::sync::Arc::new(Memory { at, len, pages: false, region: 0 })
             }
             let _ = mi;
             for (name, make) in [("mimalloc zeroed", mi as fn(usize) -> std::sync::Arc<Memory>), ("pages", Memory::zeroed_pages)] {
