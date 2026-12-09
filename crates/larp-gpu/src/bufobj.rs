@@ -248,6 +248,11 @@ impl Object {
         }
     }
 
+    /// Why it left the class (`Leave as u8`), 0 while in it.
+    pub(crate) fn left_why(&self) -> u8 {
+        self.left.load(Relaxed)
+    }
+
     /// Diagnostics: why it left the class, in words (`None`: in it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn left_words(&self) -> Option<&'static str> {

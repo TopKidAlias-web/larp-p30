@@ -1033,6 +1033,9 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
+            if let Some(arena) = spent::take() {
+                return Some(Made::Arena(arena));
+            }
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
@@ -1105,8 +1108,93 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
-    drop(spare);
+    if let Some(Made::Arena(arena)) = spare {
+        spent::put(arena);
+    }
     Some(r)
+}
+
+/// For the memory line: upload arenas taken again, kept, let go over the cap.
+pub(crate) fn arenas_kept() -> [u64; 3] {
+    std::array::from_fn(|i| spent::COUNTS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Arenas of upload memory used up (or made and not needed), kept to be
+/// cut from again from the start once nothing else holds them.
+///
+/// Runs L12 and L13: a new 32 MiB arena was a placed upload buffer made on
+/// whichever thread lacked room (storage workers landing mips, the title's
+/// texture threads: `Host::upload_buffer`, at times a 128 MiB heap with
+/// it), and a used-up one was destroyed where its last cut was let go:
+/// both inside the driver's lock and the video memory manager, 22-29 ms
+/// convoys of every storage worker and three of the capture's 16 stutters.
+///
+/// Safe to cut again: every copy cut from an arena holds a reference of its
+/// buffer until the card is done with it (the arena is let go at once when
+/// replaced, so that rule is what keeps its memory alive today); an arena
+/// is taken back only when the reference kept here is its last
+/// ([`crate::host::references`], counted under the lock, where no other
+/// reference can be made), so no cut of its old life is still to be read.
+/// What a cut holds before the CPU fills it does not matter (upload
+/// memory: the module's cuts are filled whole). The buffer stays mapped.
+///
+/// At most [`spent::KEEP`] arenas are kept; more are let go as before.
+/// `LARP_UPLOAD_ARENAS_KEEP=0` keeps none.
+mod spent {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::Arena;
+
+    /// Arenas kept at most by default (32 MiB each).
+    pub(super) const KEEP: usize = 8;
+
+    struct Kept(Vec<Arena>);
+    // SAFETY: D3D12 objects are free-threaded; a kept arena's mapping is
+    // written by no one until it is taken.
+    unsafe impl Send for Kept {}
+
+    static SPENT: Mutex<Kept> = Mutex::new(Kept(Vec::new()));
+    /// Taken again, kept, let go (over the cap).
+    pub(super) static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    fn most() -> usize {
+        static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *MOST.get_or_init(|| {
+            let most = std::env::var("LARP_UPLOAD_ARENAS_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(KEEP);
+            tracing::info!(most, "texture uploads: used-up upload arenas kept to cut from again (LARP_UPLOAD_ARENAS_KEEP)");
+            most
+        })
+    }
+
+    /// A kept arena that nothing else holds, from its start.
+    pub(super) fn take() -> Option<Arena> {
+        if most() == 0 {
+            return None;
+        }
+        let mut kept = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        let at = kept.0.iter().position(|a| crate::host::references(&a.buffer) == 1)?;
+        let mut arena = kept.0.swap_remove(at);
+        drop(kept);
+        arena.used = 0;
+        COUNTS[0].fetch_add(1, Relaxed);
+        Some(arena)
+    }
+
+    /// Keeps `arena`, or lets it go past the cap.
+    pub(super) fn put(arena: Arena) {
+        let most = most();
+        let mut kept = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.0.len() < most {
+            kept.0.push(arena);
+            drop(kept);
+            COUNTS[1].fetch_add(1, Relaxed);
+        } else {
+            drop(kept);
+            COUNTS[2].fetch_add(1, Relaxed);
+            drop(arena);
+        }
+    }
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);

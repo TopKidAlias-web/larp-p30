@@ -55,6 +55,10 @@ use crate::watch::PAGE;
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
+    /// A buffer object's copy that a list declared shader writes to: its
+    /// card buffer holds bytes no upload wrote, so it is not kept for
+    /// another object's copy (`kept`).
+    shader_written: std::sync::atomic::AtomicBool,
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
@@ -1486,8 +1490,16 @@ impl Drop for Shadow {
         // waited (run L12). A reference of each is handed to `larp-reaper`,
         // so this thread's releases are not the last; the object lives a
         // little longer, never shorter. `LARP_SHADOW_REAP=0` releases here.
+        // A buffer object's copy whose card buffer only uploads wrote is
+        // kept for the next copy of its size (`kept`): no destruction here,
+        // no creation there.
+        let kept = self.uploaded.as_ref().is_some_and(|object| {
+            !self.shader_written.load(Ordering::Relaxed)
+                && kept::may_keep(object.left_why())
+                && kept::keep(&self.buffer, self.len.next_multiple_of(1 << 16), self.len)
+        });
         if reap_on() {
-            let mut last = vec![self.buffer.clone()];
+            let mut last = if kept { Vec::new() } else { vec![self.buffer.clone()] };
             if let Some(card) = &mut self.card {
                 last.push(card.staging.clone());
                 if let Some(before) = card.before.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
@@ -1529,6 +1541,128 @@ impl Drop for Shadow {
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
+        }
+    }
+}
+
+/// Card buffers of buffer objects' copies whose objects went, kept for
+/// the next copies of their sizes.
+///
+/// Run L12's capture: 13 of 16 stutters were recording threads inside
+/// `State::bind` making these buffers one at a time (`Host::uav_buffer`,
+/// `CreateCommittedResource`: the video memory manager maps and commits,
+/// ~1 ms a buffer, 13-56 in a stutter frame) and letting dropped ones go
+/// (a decommit each). Kept, neither happens again for a size seen before.
+///
+/// Safe to give out: a copy's last reference goes only after every list
+/// that held it was reset behind its submission's fence, or after
+/// `crate::host::retire` saw the submissions running at its retirement
+/// finish, so the card is done with the buffer (the same rule its release
+/// relies on); buffers decay to the common state when their submission
+/// finishes. A buffer is kept only if uploads alone wrote it (no shader
+/// writes declared, the object did not leave its class as a copy's
+/// destination) and given only to a copy at least as long as the one that
+/// last had it: the new object's first upload writes all of its bytes
+/// before any list of the title's reads them, and past them the buffer is
+/// still zeroed as made. Its residency priority and its count in the
+/// host's memory (`crate::hostmem`: the buffer lives) stay.
+///
+/// `LARP_OBJECT_KEEP_MB` (default 512) caps the bytes kept; 0 keeps none.
+mod kept {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    /// A kept buffer and the length of the copy that last had it.
+    struct One(ID3D12Resource, u64);
+    // SAFETY: D3D12 resources are free-threaded.
+    unsafe impl Send for One {}
+
+    #[derive(Default)]
+    struct Kept {
+        by_size: HashMap<u64, Vec<One>>,
+        bytes: u64,
+    }
+
+    static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+    /// Given out, made instead (nothing kept fit), kept, not kept (over the cap).
+    pub(super) static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// Bytes kept now.
+    pub(super) static BYTES: AtomicU64 = AtomicU64::new(0);
+
+    fn cap() -> u64 {
+        static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *CAP.get_or_init(|| {
+            let mb = std::env::var("LARP_OBJECT_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512);
+            tracing::info!(mb, "buffer objects: card buffers of gone objects' copies kept for reuse (LARP_OBJECT_KEEP_MB)");
+            mb << 20
+        })
+    }
+
+    /// Whether a copy whose object left its class for `why` (0: did not)
+    /// holds only uploaded bytes: not after a copy named it a destination
+    /// or shaders wrote it.
+    pub(super) fn may_keep(why: u8) -> bool {
+        why != crate::bufobj::Leave::CopyDest as u8 && why != crate::bufobj::Leave::ShaderWrites as u8
+    }
+
+    /// A kept buffer of `size` bytes last had by a copy no longer than `len`.
+    pub(super) fn take(size: u64, len: u64) -> Option<ID3D12Resource> {
+        if cap() == 0 {
+            return None;
+        }
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let found = kept.as_mut().and_then(|k| {
+            let list = k.by_size.get_mut(&size)?;
+            let at = list.iter().rposition(|one| one.1 <= len)?;
+            let one = list.swap_remove(at);
+            k.bytes -= size;
+            Some(one.0)
+        });
+        drop(kept);
+        if found.is_some() {
+            COUNTS[0].fetch_add(1, Relaxed);
+            BYTES.fetch_sub(size, Relaxed);
+        } else {
+            COUNTS[1].fetch_add(1, Relaxed);
+        }
+        found
+    }
+
+    /// Keeps `buffer` (`size` bytes, last had by a copy of `len`), unless
+    /// that would pass the cap.
+    pub(super) fn keep(buffer: &ID3D12Resource, size: u64, len: u64) -> bool {
+        let cap = cap();
+        if cap == 0 {
+            return false;
+        }
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let k = kept.get_or_insert_with(Kept::default);
+        if k.bytes + size > cap {
+            drop(kept);
+            COUNTS[3].fetch_add(1, Relaxed);
+            return false;
+        }
+        k.bytes += size;
+        k.by_size.entry(size).or_default().push(One(buffer.clone(), len));
+        drop(kept);
+        COUNTS[2].fetch_add(1, Relaxed);
+        BYTES.fetch_add(size, Relaxed);
+        true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn shader_written_or_copied_into_is_not_kept() {
+            use crate::bufobj::Leave;
+            assert!(super::may_keep(0));
+            assert!(super::may_keep(Leave::ReadLock as u8));
+            assert!(super::may_keep(Leave::LayerWrite as u8));
+            assert!(!super::may_keep(Leave::CopyDest as u8));
+            assert!(!super::may_keep(Leave::ShaderWrites as u8));
         }
     }
 }
@@ -1758,6 +1892,22 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    let c = |i: usize| kept::COUNTS[i].load(Ordering::Relaxed);
+    let arenas = crate::texevents::arenas_kept();
+    tracing::info!(
+        "  texture upload arenas: {} taken again, {} kept, {} let go over the cap so far",
+        arenas[0],
+        arenas[1],
+        arenas[2],
+    );
+    tracing::info!(
+        "  buffer objects' card buffers: {} reused, {} made, {} kept, {} let go over the cap so far; {} MB kept now",
+        c(0),
+        c(1),
+        c(2),
+        c(3),
+        kept::BYTES.load(Ordering::Relaxed) >> 20,
+    );
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -1985,6 +2135,7 @@ impl Shadow {
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
             buffer,
+            shader_written: std::sync::atomic::AtomicBool::new(false),
             host_shape: std::sync::OnceLock::new(),
             data,
             gpu,
@@ -2240,7 +2391,10 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let buffer = match kept::take(size, len) {
+            Some(buffer) => buffer,
+            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2284,6 +2438,7 @@ impl Shadow {
         // class's rule. The object leaves the class (mirrored from its next
         // lookup); what these shaders write stays in this copy.
         if let Some(object) = &self.uploaded {
+            self.shader_written.store(true, Ordering::Relaxed);
             object.leave(crate::bufobj::Leave::ShaderWrites);
             list.hold_copy(self);
             return;
