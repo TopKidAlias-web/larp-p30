@@ -1704,6 +1704,8 @@ struct Picks {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    /// `by_watch`'s ranges by where they begin ([`WatchIndex`]).
+    watch_index: WatchIndex,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1777,6 +1779,7 @@ impl Picks {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                self.watch_index.remove(was.watch);
             }
         }
         Some(was)
@@ -1796,7 +1799,11 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let watch = self.by_watch.entry(picked.watch).or_default();
+        if watch.is_empty() {
+            self.watch_index.insert(picked.watch);
+        }
+        watch.insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -1819,6 +1826,162 @@ impl Picks {
 }
 
 /// `ranges` in order, those that meet joined.
+/// Heap passes with changes: watched ranges, joined changes, passes through
+/// [`WatchIndex`], passes over all ranges (summed; `crate::host` logs them).
+pub(crate) static WATCH_PASSES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `LARP_WATCH_INDEX` (on unless `0`/`off`): the heap pass finds the watched
+/// ranges a change meets through [`WatchIndex`], not by looking at all of them.
+fn watch_index_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_WATCH_INDEX", "heap pass: watched ranges indexed by place")
+}
+
+/// Watched ranges (begin, end) by where they begin, in classes by length
+/// (the class of a range of length `n` holds lengths up to `2^(k+1)`), so
+/// that those meeting a range are found near it.
+///
+/// L20's capture: the heap pass (`State::heap_buffers`, once a frame on a
+/// title recording thread, ahead of the frame's submission) looked at
+/// every watched range of `Picks::by_watch` for each pass with a change,
+/// a hash-table walk with a binary search each: 4.7% of the recording
+/// threads' samples at one loop, some 4 ms a frame on one thread.
+#[derive(Default)]
+struct WatchIndex {
+    classes: Vec<std::collections::BTreeSet<(u64, u64)>>,
+}
+
+impl WatchIndex {
+    fn class((from, to): (u64, u64)) -> usize {
+        to.saturating_sub(from).max(1).ilog2() as usize
+    }
+
+    fn insert(&mut self, watch: (u64, u64)) {
+        let k = Self::class(watch);
+        if self.classes.len() <= k {
+            self.classes.resize_with(k + 1, Default::default);
+        }
+        self.classes[k].insert(watch);
+    }
+
+    fn remove(&mut self, watch: (u64, u64)) {
+        if let Some(class) = self.classes.get_mut(Self::class(watch)) {
+            class.remove(&watch);
+        }
+    }
+
+    /// The ranges `meets(joined, range)` holds for, each once, in order.
+    fn meeting(&self, joined: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut found = Vec::new();
+        for (k, class) in self.classes.iter().enumerate() {
+            if class.is_empty() {
+                continue;
+            }
+            // A range of this class meeting [c, d) begins after c - 2^(k+1)
+            // and no later than d.
+            let reach = 1u64.checked_shl(k as u32 + 1).unwrap_or(u64::MAX);
+            for &(c, d) in joined {
+                for &watch in class.range((c.saturating_sub(reach), 0)..=(d, u64::MAX)) {
+                    if meets(joined, watch) {
+                        found.push(watch);
+                    }
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+#[cfg(test)]
+mod watch_index_tests {
+    use super::{WatchIndex, joined, meets};
+
+    #[test]
+    #[ignore = "timing only"]
+    fn meeting_time_at_frame_scale() {
+        let mut x = 7u64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut index = WatchIndex::default();
+        let mut map: crate::host::FastMap<(u64, u64), u32> = Default::default();
+        for _ in 0..80_000 {
+            let from = next(4 << 30);
+            let len = if next(50) == 0 { next(64 << 20) } else { next(256 << 10) };
+            index.insert((from, from + len));
+            map.insert((from, from + len), 1);
+        }
+        for changes_n in [10u64, 200, 2000] {
+            let changes = joined((0..changes_n).map(|_| { let f = next(4 << 30); (f, f + 4096 + next(1 << 20)) }).collect());
+            let t = std::time::Instant::now();
+            let mut a = 0;
+            for _ in 0..20 {
+                a += map.keys().filter(|&&w| meets(&changes, w)).count();
+            }
+            let old = t.elapsed().as_secs_f64() * 50.0;
+            let t = std::time::Instant::now();
+            let mut b = 0;
+            for _ in 0..20 {
+                b += index.meeting(&changes).len();
+            }
+            let new = t.elapsed().as_secs_f64() * 50.0;
+            assert_eq!(a, b);
+            println!("{changes_n} changes: all ranges {old:.3} ms, index {new:.3} ms ({} met)", a / 20);
+        }
+    }
+
+    #[test]
+    fn meeting_is_every_range_meets_holds_for() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        for round in 0..400 {
+            let span = if round % 4 == 0 { 1 << 40 } else { 1 << 16 };
+            let mut index = WatchIndex::default();
+            let mut watches = std::collections::BTreeSet::new();
+            for _ in 0..next(300) {
+                let from = next(span);
+                let len = match next(5) {
+                    0 => 0,
+                    1 => next(16),
+                    2 => next(span / 4),
+                    _ => next(4096),
+                };
+                let w = (from, from + len);
+                if watches.insert(w) {
+                    index.insert(w);
+                }
+            }
+            // Some taken out again.
+            let gone: Vec<_> = watches.iter().copied().filter(|_| next(4) == 0).collect();
+            for w in gone {
+                watches.remove(&w);
+                index.remove(w);
+            }
+            let changes = joined(
+                (0..next(12))
+                    .map(|_| {
+                        let from = next(span);
+                        let most = if next(3) == 0 { span / 8 } else { 512 };
+                        (from, from + next(most).max(1))
+                    })
+                    .collect(),
+            );
+            let want: Vec<_> = watches.iter().copied().filter(|&w| meets(&changes, w)).collect();
+            assert_eq!(index.meeting(&changes), want, "round {round}");
+        }
+    }
+}
+
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
     let mut write = 0;
@@ -3846,9 +4009,24 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                    // The index where changes are few against the ranges
+                    // (measured at 80,000 ranges: 10 changes 0.8 -> 0.01 ms,
+                    // 200 changes 1.3 -> 0.2 ms, 2,000 changes no faster).
+                    let index = watch_index_on() && changes.len() * 64 <= picks.by_watch.len();
+                    WATCH_PASSES[0].fetch_add(picks.by_watch.len() as u64, Ordering::Relaxed);
+                    WATCH_PASSES[1].fetch_add(changes.len() as u64, Ordering::Relaxed);
+                    WATCH_PASSES[if index { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+                    if index {
+                        for watch in picks.watch_index.meeting(&changes) {
+                            if let Some(at) = picks.by_watch.get(&watch) {
+                                slots.extend(at.iter().copied());
+                            }
+                        }
+                    } else {
+                        for (watch, at) in &picks.by_watch {
+                            if meets(&changes, *watch) {
+                                slots.extend(at.iter().copied());
+                            }
                         }
                     }
                 }

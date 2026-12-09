@@ -15977,6 +15977,22 @@ impl Meter {
                     freed[1],
                 );
             }
+            {
+                let w = crate::draw::WATCH_PASSES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+                let line = format!(
+                    "the heap pass per frame: {picked:.1} passes, {picked_ms:.2} ms; with changes: {:.0} watched ranges, \
+                     {:.0} joined changes a pass, {} passes by the index, {} over all ranges (LARP_WATCH_INDEX)",
+                    w[0] as f64 / (w[2] + w[3]).max(1) as f64,
+                    w[1] as f64 / (w[2] + w[3]).max(1) as f64,
+                    w[2],
+                    w[3],
+                );
+                if crate::stall::spikes_on() {
+                    tracing::info!("{line}");
+                } else {
+                    tracing::debug!("{line}");
+                }
+            }
             tracing::debug!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
                  buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
