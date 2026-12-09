@@ -339,6 +339,13 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
+    if let Some(note) = activation_note(message, wparam) {
+        // Logged only: nothing else changes. Run L35 lost the foreground to
+        // a desktop hot key for 11 s (no tearing then: shown 13.9/20.8/27.8
+        // ms apart, 7-12 ms more latency) and the click that took it back
+        // stalled the title's message pump 285 ms.
+        tracing::info!(other_thread = lparam, "title window: {note}");
+    }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
@@ -365,6 +372,18 @@ extern "system" fn window_proc(
             None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
         }
     }
+}
+
+/// What a `WM_ACTIVATEAPP` says, for the log: the process's windows lost
+/// the foreground to another application's (`wparam` 0) or got it back.
+/// `None` for any other message.
+fn activation_note(message: u32, wparam: usize) -> Option<&'static str> {
+    (message == wm::WM_ACTIVATEAPP).then_some(if wparam == 0 {
+        "another application is in the foreground (presentation is no longer \
+         torn; a click back re-activates it)"
+    } else {
+        "back in the foreground"
+    })
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -521,6 +540,14 @@ mod wndproc_tests {
         }
         // SAFETY: forwarding unhandled messages to the ANSI default procedure.
         unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
+    }
+
+    #[test]
+    fn activation_note_only_for_activateapp() {
+        assert!(activation_note(wm::WM_ACTIVATEAPP, 0).unwrap().starts_with("another application"));
+        assert_eq!(activation_note(wm::WM_ACTIVATEAPP, 1), Some("back in the foreground"));
+        assert_eq!(activation_note(wm::WM_ACTIVATE, 0), None);
+        assert_eq!(activation_note(wm::WM_SETFOCUS, 1), None);
     }
 
     #[test]
