@@ -1081,6 +1081,17 @@ pub fn landed(into: Destination, ok: bool) {
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
+            // The host texture the upload goes into, made here (the thread
+            // that landed the read, no lock held) rather than by the next
+            // submission's drain (`Host::mips_send`'s `find`). Run L15's
+            // capture: the title's render thread, whose submission the card
+            // waited for in 16.7% of the time, spent 15% of its busy time
+            // making these (`Hosted::texture` → D3D12MA → `CreatePlacedResource`)
+            // inside `Host::submit`. The same texture either way (one
+            // `OnceLock`); only the thread that makes it changes.
+            if early_texture() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
         }
@@ -1804,6 +1815,18 @@ mod kept_cap_tests {
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
+/// `LARP_MIPS_EARLY_TEXTURE` (on unless `0`/`off`): a landed read's host
+/// texture is made by the thread that landed it (`landed`).
+fn early_texture() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_MIPS_EARLY_TEXTURE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on = !off, "mips: a landed read's host texture made where it landed (LARP_MIPS_EARLY_TEXTURE)");
+        !off
+    })
+}
+
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
