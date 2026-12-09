@@ -1040,12 +1040,61 @@ mod copy_runs_tests {
     }
 }
 
+/// Under `LARP_SPIKE_MS`, the shape of the fed heap's copies at each send
+/// (`HEAP_SHAPE`): announced pieces; runs if only heap adjacency counted
+/// (whatever staging they came from); runs if gaps up to 256 B, 4 KiB were
+/// joined too; pieces overlapping an earlier one of the same send. Says
+/// what a different staging order, or joining across gaps, could save
+/// before either is built (L17: 13,000-20,000 copies a frame).
+static HEAP_SHAPE: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn heap_shape(copies: &[CopyRef<'_>]) {
+    let mut spans: Vec<(u64, u64)> =
+        copies.iter().filter(|c| matches!(c.class, CopyClass::Heap)).map(|c| (c.at, c.at + c.len)).collect();
+    if spans.is_empty() {
+        return;
+    }
+    spans.sort_unstable();
+    let mut runs = [1u64; 3];
+    let mut ends = [spans[0].1; 3];
+    let mut overlaps = 0u64;
+    for &(from, to) in &spans[1..] {
+        if from < ends[0] {
+            overlaps += 1;
+        }
+        for (k, gap) in [0u64, 256, 4096].into_iter().enumerate() {
+            if from > ends[k] + gap {
+                runs[k] += 1;
+            }
+            ends[k] = ends[k].max(to);
+        }
+    }
+    let add = |i: usize, v: u64| HEAP_SHAPE[i].fetch_add(v, Ordering::Relaxed);
+    add(0, spans.len() as u64);
+    add(1, runs[0]);
+    add(2, runs[1]);
+    add(3, runs[2]);
+    add(4, overlaps);
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
+    let shape: [u64; 5] = std::array::from_fn(|i| HEAP_SHAPE[i].swap(0, Ordering::Relaxed));
+    if shape[0] > 0 {
+        tracing::info!(
+            "the fed heap's copies per frame: {:.0} pieces announced; {:.0} runs by heap adjacency alone, {:.0} joining \
+             gaps to 256 B, {:.0} to 4 KiB; {:.1} overlapping an earlier piece of the same send",
+            shape[0] as f64 / frames,
+            shape[1] as f64 / frames,
+            shape[2] as f64 / frames,
+            shape[3] as f64 / frames,
+            shape[4] as f64 / frames,
+        );
+    }
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
@@ -9097,6 +9146,9 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
+        if crate::stall::spikes_on() {
+            heap_shape(copies);
+        }
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         let count = runs.len();
         if count == 0 {
