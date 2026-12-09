@@ -886,7 +886,8 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
-/// `LARP_PIECES_READ_IN_PLACE` (on unless `0`/`off`): a piece's system copy
+/// `LARP_PIECES_READ_IN_PLACE` (off unless set to `1`; one change a run):
+/// a piece's system copy
 /// lies in the streamed arena (`crate::pager`), whose pages only the layer
 /// commits (read-write) and decommits, and on which the title has no call
 /// that changes a protection (no guard page there). So it is read in place
@@ -899,7 +900,7 @@ pub fn ended(object: usize, system: usize) {
 /// that makes buffers (31380).
 fn pieces_read_in_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_PIECES_READ_IN_PLACE", "pieces: system copies read in place")
+    crate::perf_flags::env_opt_in(&ON, "LARP_PIECES_READ_IN_PLACE", "pieces: system copies read in place")
 }
 
 /// Reads `into.len()` bytes of a piece's system copy at `system`; false if a
