@@ -85,11 +85,19 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
+    /// Under `LARP_SPIKE_MS`: nanoseconds this thread spent in each kind of
+    /// wait ([`Doing`]), and the waits, summed when each ends (only the
+    /// thread itself adds, with a plain store).
+    waited: [AtomicU64; KINDS],
+    waits: [AtomicU64; KINDS],
     /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
     /// (diagnostics; only the thread itself counts, with a plain store).
     #[cfg(feature = "diagnostics")]
     counts: [AtomicU64; 2],
 }
+
+/// Kinds of [`Doing`].
+const KINDS: usize = 12;
 
 static SLOT: [Slot; SLOTS] = [const {
     Slot {
@@ -97,6 +105,8 @@ static SLOT: [Slot; SLOTS] = [const {
         what: AtomicU32::new(0),
         arg: AtomicU64::new(0),
         since: AtomicU64::new(0),
+        waited: [const { AtomicU64::new(0) }; KINDS],
+        waits: [const { AtomicU64::new(0) }; KINDS],
         #[cfg(feature = "diagnostics")]
         counts: [const { AtomicU64::new(0) }; 2],
     }
@@ -150,6 +160,8 @@ fn slot() -> Option<&'static Slot> {
 /// What [`doing`] returns: puts the slot back as it was when dropped.
 pub(crate) struct Noted {
     before: Option<(u32, u64, u64)>,
+    /// Under `LARP_SPIKE_MS`: the kind noted and when the wait began.
+    timed: Option<(u32, std::time::Instant)>,
     /// The profiler's zone of it (`larp_tracy`).
     #[allow(dead_code)]
     zone: larp_tracy::Zone,
@@ -179,6 +191,12 @@ fn zone(what: Doing) -> larp_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
+        if let (Some((what, began)), Some(s)) = (self.timed, slot()) {
+            let i = what as usize;
+            let ns = began.elapsed().as_nanos() as u64;
+            s.waited[i].store(s.waited[i].load(Relaxed) + ns, Relaxed);
+            s.waits[i].store(s.waits[i].load(Relaxed) + 1, Relaxed);
+        }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
@@ -193,15 +211,108 @@ impl Drop for Noted {
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, timed: None, zone };
     };
+    let timed = (spike_ms() != 0).then(|| (what as u32, std::time::Instant::now()));
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), timed, zone }
+}
+
+/// `LARP_SPIKE_MS`: a frame that took longer than this many milliseconds
+/// from the present before it is said with where our threads waited in it
+/// ([`presented`]). 0 or unset: off, and nothing is timed.
+fn spike_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("LARP_SPIKE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if ms != 0 {
+            tracing::info!("spikes: a frame over {ms} ms is said with where our threads waited in it (LARP_SPIKE_MS)");
+        }
+        ms
+    })
+}
+
+/// What [`presented`] keeps from one present to the next.
+struct Last {
+    at: std::time::Instant,
+    /// Each slot's [`Slot::waited`] and [`Slot::waits`] at that present.
+    waited: Vec<[u64; KINDS]>,
+    waits: Vec<[u64; KINDS]>,
+    frames: u64,
+    said: u64,
+}
+
+/// A picture of frame `frame` is being presented (`Host::present`). Under
+/// `LARP_SPIKE_MS`, when the time since the last present is over it, says
+/// the frame's time, how long our threads waited in it by kind (summed over
+/// threads, with the count of waits), and the threads that waited longest.
+/// Idle is a thread of ours with nothing to do: work that had not come.
+pub(crate) fn presented(frame: u64) {
+    let limit = spike_ms();
+    if limit == 0 {
+        return;
+    }
+    static LAST: std::sync::Mutex<Option<Last>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let read = |field: fn(&Slot) -> &[AtomicU64; KINDS]| -> Vec<[u64; KINDS]> {
+        SLOT[..taken].iter().map(|s| std::array::from_fn(|k| field(s)[k].load(Relaxed))).collect()
+    };
+    let (waited, waits) = (read(|s| &s.waited), read(|s| &s.waits));
+    let Some(l) = last.as_mut() else {
+        *last = Some(Last { at: now, waited, waits, frames: 0, said: 0 });
+        return;
+    };
+    let ms = now.duration_since(l.at).as_secs_f64() * 1e3;
+    l.frames += 1;
+    if ms > limit as f64 {
+        let before = |v: &Vec<[u64; KINDS]>, i: usize, k: usize| v.get(i).map_or(0, |a| a[k]);
+        let mut kinds = [(0u64, 0u64); KINDS];
+        let mut threads: Vec<(u64, usize, usize)> = Vec::new();
+        for i in 0..taken {
+            let mut most = (0u64, 0usize);
+            for k in 1..KINDS {
+                let d = waited[i][k].saturating_sub(before(&l.waited, i, k));
+                let n = waits[i][k].saturating_sub(before(&l.waits, i, k));
+                kinds[k].0 += d;
+                kinds[k].1 += n;
+                if k != Doing::Idle as usize && d > most.0 {
+                    most = (d, k);
+                }
+            }
+            if most.0 > 0 {
+                threads.push((most.0, i, most.1));
+            }
+        }
+        threads.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let by_kind: Vec<String> = (1..KINDS)
+            .filter(|&k| kinds[k].1 > 0)
+            .map(|k| format!("{:?} {:.1} ms ({})", Doing::from(k as u32), kinds[k].0 as f64 / 1e6, kinds[k].1))
+            .collect();
+        let longest: Vec<String> = threads
+            .iter()
+            .take(4)
+            .map(|&(ns, i, k)| {
+                let thread = SLOT[i].thread.load(Relaxed);
+                format!("{thread} \"{}\" {:?} {:.1} ms", name_of(thread), Doing::from(k as u32), ns as f64 / 1e6)
+            })
+            .collect();
+        l.said += 1;
+        tracing::warn!(
+            "spike: frame {frame} took {ms:.1} ms (over {limit}; {} of {} frames so far); our threads waited: {}; longest: {}",
+            l.said,
+            l.frames,
+            if by_kind.is_empty() { "nothing noted".into() } else { by_kind.join(", ") },
+            if longest.is_empty() { "none".into() } else { longest.join("; ") },
+        );
+    }
+    *l = Last { at: now, waited, waits, frames: l.frames, said: l.said };
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
