@@ -125,6 +125,16 @@ pub(crate) fn batch_last_hit() -> bool {
     env_opt_in(&ON, "LARP_BATCH_LAST_HIT", "refresh batch remembers its last copy")
 }
 
+#[inline]
+pub(crate) fn opt_skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+        "skip submitting untouched title command lists",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{flag_on, opt_in};
