@@ -59,6 +59,11 @@ pub(crate) struct Shadow {
     /// card buffer holds bytes no upload wrote, so it is not kept for
     /// another object's copy (`kept`).
     shader_written: std::sync::atomic::AtomicBool,
+    /// A buffer object's copy on a kept card buffer (`kept`) whose last
+    /// copy's bytes reached past this one's `len`: the end of those bytes,
+    /// zeroed by this copy's first upload ([`Shadow::first_upload_len`]);
+    /// 0 for none.
+    stale_to: u64,
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
@@ -1496,7 +1501,7 @@ impl Drop for Shadow {
         let kept = self.uploaded.as_ref().is_some_and(|object| {
             !self.shader_written.load(Ordering::Relaxed)
                 && kept::may_keep(object.left_why())
-                && kept::keep(&self.buffer, self.len.next_multiple_of(1 << 16), self.len)
+                && kept::keep(&self.buffer, self.len.next_multiple_of(1 << 16), self.len.max(self.stale_to))
         });
         if reap_on() {
             let mut last = if kept { Vec::new() } else { vec![self.buffer.clone()] };
@@ -1561,10 +1566,13 @@ impl Drop for Shadow {
 /// relies on); buffers decay to the common state when their submission
 /// finishes. A buffer is kept only if uploads alone wrote it (no shader
 /// writes declared, the object did not leave its class as a copy's
-/// destination) and given only to a copy at least as long as the one that
-/// last had it: the new object's first upload writes all of its bytes
-/// before any list of the title's reads them, and past them the buffer is
-/// still zeroed as made. Its residency priority and its count in the
+/// destination). The new object's first upload writes all of its bytes
+/// before any list of the title's reads them; past them the buffer reads
+/// zeroed as made: given to a copy shorter than the last one that had it,
+/// the first upload also writes zeros up to where that one's bytes reached
+/// (`Shadow::stale_to`). Run L14: with buffers given only to copies at
+/// least as long, 7,363 were still made against 16,272 reused while 4,600
+/// sat kept. Its residency priority and its count in the
 /// host's memory (`crate::hostmem`: the buffer lives) stay.
 ///
 /// `LARP_OBJECT_KEEP_MB` (default 512) caps the bytes kept; 0 keeps none.
@@ -1587,8 +1595,9 @@ mod kept {
     }
 
     static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
-    /// Given out, made instead (nothing kept fit), kept, not kept (over the cap).
-    pub(super) static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// Given out, made instead (none of the size kept), kept, not kept (over
+    /// the cap), given out with a longer last copy's tail to zero.
+    pub(super) static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
     /// Bytes kept now.
     pub(super) static BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -1608,27 +1617,45 @@ mod kept {
         why != crate::bufobj::Leave::CopyDest as u8 && why != crate::bufobj::Leave::ShaderWrites as u8
     }
 
-    /// A kept buffer of `size` bytes last had by a copy no longer than `len`.
-    pub(super) fn take(size: u64, len: u64) -> Option<ID3D12Resource> {
+    /// A kept buffer of `size` bytes, and how far its last copy's bytes
+    /// reached: one that reached no further than `len` if there is one
+    /// (nothing to zero), else the latest kept (the caller zeroes its
+    /// bytes past `len` with the first upload).
+    pub(super) fn take(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         if cap() == 0 {
             return None;
         }
         let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         let found = kept.as_mut().and_then(|k| {
             let list = k.by_size.get_mut(&size)?;
-            let at = list.iter().rposition(|one| one.1 <= len)?;
+            let at = pick(list.iter().map(|one| one.1), len)?;
             let one = list.swap_remove(at);
             k.bytes -= size;
-            Some(one.0)
+            Some((one.0, one.1))
         });
         drop(kept);
-        if found.is_some() {
-            COUNTS[0].fetch_add(1, Relaxed);
-            BYTES.fetch_sub(size, Relaxed);
-        } else {
-            COUNTS[1].fetch_add(1, Relaxed);
+        match &found {
+            Some((_, to)) => {
+                COUNTS[0].fetch_add(1, Relaxed);
+                if *to > len {
+                    COUNTS[4].fetch_add(1, Relaxed);
+                }
+                BYTES.fetch_sub(size, Relaxed);
+            }
+            None => {
+                COUNTS[1].fetch_add(1, Relaxed);
+            }
         }
         found
+    }
+
+    /// Which of the kept buffers of a size (how far each one's last copy's
+    /// bytes reached, oldest first) a copy of `len` bytes takes: the latest
+    /// that reached no further, else the latest.
+    fn pick(reached: impl DoubleEndedIterator<Item = u64> + ExactSizeIterator, len: u64) -> Option<usize> {
+        let n = reached.len();
+        let mut reached = reached;
+        reached.rposition(|to| to <= len).or_else(|| n.checked_sub(1))
     }
 
     /// Keeps `buffer` (`size` bytes, last had by a copy of `len`), unless
@@ -1655,6 +1682,15 @@ mod kept {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn a_copy_takes_one_needing_no_zeros_first() {
+            let pick = |v: &[u64], len| super::pick(v.iter().copied(), len);
+            assert_eq!(pick(&[], 100), None);
+            assert_eq!(pick(&[50, 200, 80], 100), Some(2));
+            assert_eq!(pick(&[50, 200, 300], 100), Some(0));
+            assert_eq!(pick(&[200, 300], 100), Some(1));
+        }
+
         #[test]
         fn shader_written_or_copied_into_is_not_kept() {
             use crate::bufobj::Leave;
@@ -1901,8 +1937,10 @@ pub(crate) fn memory_line() {
         arenas[2],
     );
     tracing::info!(
-        "  buffer objects' card buffers: {} reused, {} made, {} kept, {} let go over the cap so far; {} MB kept now",
+        "  buffer objects' card buffers: {} reused ({} of them with a longer last copy's tail zeroed), {} made, {} kept, \
+         {} let go over the cap so far; {} MB kept now",
         c(0),
+        c(4),
         c(1),
         c(2),
         c(3),
@@ -2136,6 +2174,7 @@ impl Shadow {
         Shadow {
             buffer,
             shader_written: std::sync::atomic::AtomicBool::new(false),
+            stale_to: 0,
             host_shape: std::sync::OnceLock::new(),
             data,
             gpu,
@@ -2373,6 +2412,12 @@ impl Shadow {
 
     /// Whether this is the copy of a buffer object of `crate::bufobj`'s
     /// class ([`Shadow::uploaded_copy`]).
+    /// The bytes the copy's first upload writes: its own, and up to where
+    /// a kept buffer's last copy reached past them ([`Shadow::stale_to`]).
+    fn first_upload_len(&self) -> u64 {
+        self.len.max(self.stale_to)
+    }
+
     pub(crate) fn uploaded(&self) -> bool {
         self.uploaded.is_some()
     }
@@ -2391,9 +2436,9 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = match kept::take(size, len) {
-            Some(buffer) => buffer,
-            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        let (buffer, stale_to) = match kept::take(size, len) {
+            Some(kept) => kept,
+            None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, 0),
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2402,6 +2447,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.stale_to = if stale_to > len { stale_to } else { 0 };
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -4126,6 +4172,14 @@ fn owned_upload_held(
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    // A first upload into a kept buffer whose last copy reached further:
+    // zeros up to there, sent with the bytes (the piece was cut that long,
+    // `Shadow::first_upload_len`).
+    let sent = if matches!(why, Upload::First) { shadow.first_upload_len() } else { len };
+    if sent > len {
+        // SAFETY: the piece is `sent` bytes long.
+        unsafe { std::ptr::write_bytes(data.add(len as usize), 0, (sent - len) as usize) };
+    }
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4172,7 +4226,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: sent, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4768,7 +4822,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                match first_sends(copy.first_upload_len(), &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
