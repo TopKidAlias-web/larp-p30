@@ -1741,6 +1741,10 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// The slots whose view reads a copy.
     views: u32,
+    /// Slots a look ahead of the pass was named to look at and left when
+    /// the pass asked for the lock (`LARP_HEAP_PASS_AHEAD`): the next look
+    /// looks at them with its own.
+    pending: Vec<u32>,
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -1910,6 +1914,12 @@ mod ahead {
     static HOST: AtomicUsize = AtomicUsize::new(0);
     /// Looks run, slots they looked at, their microseconds.
     pub(super) static LOOKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// Passes waiting for [`HEAP_PICKS`]' lock: a look ahead stops at its
+    /// next slot while one does (run 34: recording threads waited for a
+    /// look's lock 119 times in 5 s, 96 ms, up to 4.9 ms).
+    pub(super) static PASS_WANTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// Looks that stopped for a pass.
+    pub(super) static YIELDS: AtomicU64 = AtomicU64::new(0);
 
     /// The pass of `host` (of title heap `heap`) ran: the next looks are of
     /// it. The thread starts at the first. Under [`HEAP_PICKS`]' lock.
@@ -1956,7 +1966,7 @@ mod ahead {
                 (&*(heap as *const crate::descriptor::Heap), &*(host as *const crate::descriptor::host::HostHeap))
             };
             let picks: &mut Picks = kept.get_or_insert_with(Default::default).entry(host).or_default();
-            let looked = super::look_slots(heap, host_heap, picks);
+            let looked = super::look_slots(heap, host_heap, picks, Some(&PASS_WANTS));
             drop(kept);
             LOOKS[0].fetch_add(1, Ordering::Relaxed);
             LOOKS[1].fetch_add(looked as u64, Ordering::Relaxed);
@@ -1991,6 +2001,56 @@ mod ahead {
             assert_eq!((HEAP.load(Ordering::Relaxed), HOST.load(Ordering::Relaxed)), (0, 0));
             assert!(!may_look(HOST.load(Ordering::Relaxed), 0, 1));
         }
+    }
+}
+
+/// Whether a look ahead stops before its `n`th slot: a pass waits for the
+/// lock (`yield_to`, a look ahead's), and the look made some progress
+/// (`n > 0`: each look looks at one slot at least).
+fn should_yield(yield_to: Option<&std::sync::atomic::AtomicU32>, n: usize) -> bool {
+    n > 0 && yield_to.is_some_and(|w| w.load(Ordering::Relaxed) > 0)
+}
+
+/// The slots a look ahead left ([`Picks::pending`]) join a look's own.
+fn merge_pending(slots: &mut Vec<u32>, pending: &mut Vec<u32>) {
+    slots.append(pending);
+}
+
+#[cfg(test)]
+mod yield_tests {
+    use super::{merge_pending, should_yield};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn a_look_ahead_stops_only_for_a_waiting_pass_after_one_slot() {
+        let wants = AtomicU32::new(0);
+        assert!(!should_yield(None, 5), "the pass's own look never stops");
+        assert!(!should_yield(Some(&wants), 5));
+        wants.fetch_add(1, Ordering::Relaxed);
+        assert!(!should_yield(Some(&wants), 0), "one slot at least");
+        assert!(should_yield(Some(&wants), 1));
+    }
+
+    /// Slots left by a look that stopped are looked at by the next with its
+    /// own: the union, once each.
+    #[test]
+    fn left_slots_join_the_next_look() {
+        let named = vec![9, 3, 7, 1, 5];
+        let left_at = 2;
+        let mut pending = named[left_at..].to_vec();
+        let mut next = vec![7, 2];
+        merge_pending(&mut next, &mut pending);
+        next.sort_unstable();
+        next.dedup();
+        assert!(pending.is_empty());
+        assert_eq!(next, vec![1, 2, 5, 7]);
+        let mut looked: Vec<u32> = named[..left_at].iter().chain(next.iter()).copied().collect();
+        looked.sort_unstable();
+        looked.dedup();
+        let mut all: Vec<u32> = named.iter().chain([7, 2].iter()).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(looked, all, "every named slot is looked at");
     }
 }
 
@@ -2097,10 +2157,12 @@ pub(crate) fn slot_kinds_line(frames: f64) {
     if heap_pass_ahead_on() {
         let l = ahead::LOOKS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(
-            "heap pass ahead per frame: {:.1} looks, {:.0} slots looked at, {:.2} ms (LARP_HEAP_PASS_AHEAD)",
+            "heap pass ahead per frame: {:.1} looks, {:.0} slots looked at, {:.2} ms; {:.2} stopped for the pass \
+             (LARP_HEAP_PASS_AHEAD)",
             l[0],
             l[1],
-            l[2] / 1e3
+            l[2] / 1e3,
+            ahead::YIELDS.swap(0, Ordering::Relaxed) as f64 / frames,
         );
     }
     if !slot_kinds_on() {
@@ -2140,7 +2202,15 @@ mod slot_kinds_tests {
 /// pass's refreshes are asked after it, of its list. Run by the pass, and
 /// with `LARP_HEAP_PASS_AHEAD` also ahead of it ([`ahead`]), both under
 /// [`HEAP_PICKS`]' lock. The number of slots looked at.
-fn look_slots(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, picks: &mut Picks) -> usize {
+/// `yield_to` (a look ahead): the count of passes waiting for the lock;
+/// the look stops at the next slot when one waits, its slots left for the
+/// next look ([`Picks::pending`]).
+fn look_slots(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    picks: &mut Picks,
+    yield_to: Option<&std::sync::atomic::AtomicU32>,
+) -> usize {
     let mut kinds = slot_kinds_on().then(|| SlotKinds::begin(std::ptr::from_ref(host) as usize));
     // The counts before anything is resolved: what this pass finds
     // shows every change and release up to them, and a later one names
@@ -2192,6 +2262,8 @@ fn look_slots(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::Ho
             true
         }
     };
+    // Left by a look ahead that gave the lock to a pass.
+    merge_pending(&mut slots, &mut picks.pending);
     slots.sort_unstable();
     slots.dedup();
     if all {
@@ -2236,7 +2308,12 @@ fn look_slots(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::Ho
     // for it is left as it is (taken out and put back as it was, before).
     let same_skip = !cfg!(feature = "diagnostics") && heap_pass_same();
     let mut unchanged = 0u64;
+    let mut left_at = None;
     for (n, &index) in slots.iter().enumerate() {
+        if should_yield(yield_to, n) {
+            left_at = Some(n);
+            break;
+        }
         let _before = if same_skip { None } else { picks.take(index) };
         // For a slot of the sweep's share: whether the title wrote it
         // since the pass began, and the counts now. Taken before the
@@ -2341,6 +2418,11 @@ fn look_slots(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::Ho
     HEAP_PASS_SAME.fetch_add(unchanged, Ordering::Relaxed);
     if let Some(kinds) = kinds {
         kinds.end(why);
+    }
+    if let Some(n) = left_at {
+        picks.pending.extend_from_slice(&slots[n..]);
+        ahead::YIELDS.fetch_add(1, Ordering::Relaxed);
+        return n;
     }
     slots.len()
 }
@@ -4808,7 +4890,13 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
+        // `LARP_HEAP_PASS_AHEAD`: a look ahead holding the lock stops at
+        // its next slot (`ahead::PASS_WANTS`).
+        let wants = heap_pass_ahead_on().then(|| ahead::PASS_WANTS.fetch_add(1, Ordering::Relaxed));
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        if wants.is_some() {
+            ahead::PASS_WANTS.fetch_sub(1, Ordering::Relaxed);
+        }
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -4818,7 +4906,7 @@ impl State {
         if heap_pass_ahead_on() {
             ahead::aim(std::ptr::from_ref(heap) as usize, std::ptr::from_ref(host) as usize);
         }
-        let looked = look_slots(heap, host, picks);
+        let looked = look_slots(heap, host, picks, None);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks

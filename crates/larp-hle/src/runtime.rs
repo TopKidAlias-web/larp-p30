@@ -191,6 +191,54 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
+/// The priority class `LARP_PROCESS_PRIORITY` asks for: `above`
+/// (`ABOVE_NORMAL_PRIORITY_CLASS`); `None` when unset (the default) or any
+/// other word, which leaves the class Windows gives.
+fn process_priority_from(value: Option<&std::ffi::OsStr>) -> Option<u32> {
+    match larp_core::switch::word_in("LARP_PROCESS_PRIORITY", value, &["above"]) {
+        Some("above") => Some(windows_sys::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS),
+        _ => None,
+    }
+}
+
+/// `LARP_PROCESS_PRIORITY=above` (default off): the process runs in the
+/// above-normal priority class, so every thread of the title's and the
+/// layer's keeps its priority relative to the others, two levels over the
+/// normal-class threads of other processes. Run 34: a background task of
+/// another app (backgroundTaskHost + RuntimeBroker of Feedback Hub) set the
+/// State Repository service (svchost, threads at 9) busy on ~20-27 logical
+/// processors for 1.1 s; the title's threads (8) waited in the ready queue
+/// and the frames took 47-147 ms. Nothing the process does or orders
+/// changes; only who gets a processor first when other processes want them.
+pub fn use_process_priority() {
+    let Some(class) = process_priority_from(std::env::var_os("LARP_PROCESS_PRIORITY").as_deref()) else { return };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass};
+    // SAFETY: the process's own pseudo handle.
+    let ok = unsafe { SetPriorityClass(GetCurrentProcess(), class) } != 0;
+    if ok {
+        tracing::info!(class, "process priority: above normal (LARP_PROCESS_PRIORITY)");
+    } else {
+        tracing::warn!(class, "process priority: not set (LARP_PROCESS_PRIORITY)");
+    }
+}
+
+#[cfg(test)]
+mod process_priority_tests {
+    use super::process_priority_from;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn only_above_asks_for_a_class() {
+        assert_eq!(process_priority_from(None), None);
+        assert_eq!(process_priority_from(Some(OsStr::new(""))), None);
+        assert_eq!(process_priority_from(Some(OsStr::new("high"))), None);
+        assert_eq!(
+            process_priority_from(Some(OsStr::new("Above"))),
+            Some(windows_sys::Win32::System::Threading::ABOVE_NORMAL_PRIORITY_CLASS)
+        );
+    }
+}
+
 /// Gives the process the console's millisecond timers. Titles pace
 /// themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
