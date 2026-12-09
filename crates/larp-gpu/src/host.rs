@@ -1042,7 +1042,14 @@ mod copy_runs_tests {
     }
 }
 
-/// Under `LARP_SPIKE_MS`, the shape of the fed heap's copies at each send
+/// `LARP_HEAP_SHAPE=1` (off by default; L20 found its sort at 1.7% of the
+/// render thread when it ran under every `LARP_SPIKE_MS`): the L18 measurement.
+fn heap_shape_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_SHAPE").is_ok_and(|v| v == "1"))
+}
+
+/// Under `LARP_HEAP_SHAPE`, the shape of the fed heap's copies at each send
 /// (`HEAP_SHAPE`): announced pieces; runs if only heap adjacency counted
 /// (whatever staging they came from); runs if gaps up to 256 B, 4 KiB were
 /// joined too; pieces overlapping an earlier one of the same send. Says
@@ -9150,7 +9157,7 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        if crate::stall::spikes_on() {
+        if heap_shape_on() {
             heap_shape(copies);
         }
         // `LARP_HEAP_SCATTER`: the fed heap's copies as one compute scatter
