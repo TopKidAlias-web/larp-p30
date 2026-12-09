@@ -1941,6 +1941,8 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
+                        crate::texevents::SHOWN[crate::texevents::SHOWN_NULL]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                         crate::texevents::unshown(handle);
                     }

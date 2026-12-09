@@ -2904,6 +2904,8 @@ impl State {
             _ => {
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
+                crate::texevents::SHOWN[crate::texevents::SHOWN_QUAD_WHOLE]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 p
             }
         }

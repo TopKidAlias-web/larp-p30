@@ -1787,7 +1787,6 @@ const SHOWED_COPIED: usize = 2;
 const SHOWED_OTHER: usize = 3;
 const SHOWED_IN_PLACE: usize = 4;
 const SHOWED_MOVED: usize = 5;
-#[cfg(feature = "diagnostics")]
 const SHOWED: usize = 6;
 
 /// Why a hold ended without its flip: the slot shows nothing of the
@@ -1921,6 +1920,9 @@ fn exposed(class: usize, early: Option<bool>) {
 /// A making [`hold`] let through made the slot from a texture of the
 /// registry (`crate::descriptor::host` `HostHeap::mirror`): counted, once.
 pub(crate) fn slot_made(m: Making) {
+    if m.early == Some(false) && m.class != SHOWED_SAME {
+        SHOWN[SHOWN_UNFILLED + m.class].fetch_add(1, Relaxed);
+    }
     add(SLOT_MADE + m.class, 1);
     exposed(m.class, m.early);
     #[cfg(feature = "diagnostics")]
@@ -2132,7 +2134,8 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let diag = ();
         // Held on what it shows (below), or made of `texture` and noted so.
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-        let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
+        let keep = early.is_some()
+            && should_keep_swap(keep_shown(), class, showing.map(|(s, _)| (&s.key, &s.view)), &new_key, desc);
         if !keep {
             r.show(handle, view, &texture);
         }
@@ -2196,16 +2199,90 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
         HOLDING.fetch_sub(1, Relaxed);
+        let same_hosted = Arc::ptr_eq(&h.hosted, &new);
         match class {
             SHOWED_IN_PLACE | SHOWED_MOVED => h.flipped(),
             SHOWED_NOTHING if h.nothing => h.flipped(),
             SHOWED_NOTHING => h.given_up(GAVE_UP_NOTHING),
             // (The same texture: a later record names what it waited for.)
             SHOWED_SAME => h.flipped(),
+            // A copied record of the texture the hold waited for
+            // (`LARP_KEEP_SHOWN`): its swap, as in place.
+            SHOWED_COPIED | SHOWED_OTHER if same_hosted => h.flipped(),
             _ => h.given_up(GAVE_UP_OTHER),
         }
     }
     Hold::Make(Some(Making { class, early, diag }), texture)
+}
+
+/// Release counts for the flicker audit, read and cleared by
+/// [`shown_line`]: by what the slot showed (`SHOWED_*`), the host slots
+/// made from a registry texture whose copy a list could still run before
+/// (`SHOWN_UNFILLED`: a draw could read the texture unfilled for a frame);
+/// the holds `LARP_KEEP_SHOWN` began for copied records (`SHOWN_KEPT_COPY`);
+/// the makings that found no texture and read null (`SHOWN_NULL`, from
+/// `crate::descriptor::host`).
+pub(crate) static SHOWN: [AtomicU64; 2 * SHOWED + 2] = [const { AtomicU64::new(0) }; 2 * SHOWED + 2];
+const SHOWN_UNFILLED: usize = 0;
+const SHOWN_KEPT_COPY: usize = SHOWED;
+pub(crate) const SHOWN_NULL: usize = 2 * SHOWED;
+/// Draws with a quad sample mask drawn whole while their variant is made
+/// (`crate::draw`), the fade-in fallback.
+pub(crate) const SHOWN_QUAD_WHOLE: usize = 2 * SHOWED + 1;
+
+/// The flicker audit's line, per 5 s report: counts since the last one.
+pub(crate) fn shown_line() -> String {
+    let c: Vec<u64> = SHOWN.iter().map(|n| n.swap(0, Relaxed)).collect();
+    let by = |at: usize| (0..SHOWED).map(|i| c[at + i].to_string()).collect::<Vec<_>>().join("/");
+    format!(
+        "texture slots since the last line (by what the slot showed: the same texture/nothing/a copied record/another \
+         texture/in place/moved): made from a texture whose copy a list could still run before (a draw may read it \
+         unfilled) {}; held on the old one by LARP_KEEP_SHOWN {}; made null with no texture to show {}; fade-in \
+         draws drawn whole while their variant is made {}",
+        by(SHOWN_UNFILLED),
+        by(SHOWN_KEPT_COPY),
+        c[SHOWN_NULL],
+        c[SHOWN_QUAD_WHOLE],
+    )
+}
+
+/// `LARP_KEEP_SHOWN` (Yahia Kemari, upstream fork commits 74ac87a and
+/// 21a9b14): 0 holds only in-place, moved and empty slots, as before; 1
+/// (default) also holds a slot written with a copied record of the same
+/// texture whose copy is not yet ahead of every reader, showing what it
+/// showed until the copy is, so a copied descriptor never shows the
+/// texture unfilled. (The fork's mode 2, another texture shown meanwhile,
+/// is not taken: a visual trade.)
+fn keep_shown() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = std::env::var("LARP_KEEP_SHOWN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1);
+        tracing::info!(mode, "texture slots: a copied record of a texture not filled yet keeps the slot's old view until its copy runs first (LARP_KEEP_SHOWN)");
+        mode
+    })
+}
+
+/// Whether [`hold`] keeps a slot showing what it showed while `new`'s copy
+/// is not ahead of every reader ([`keep_shown`]'s mode).
+fn should_keep_swap(
+    mode: u8,
+    class: usize,
+    old: Option<(&[u32; 14], &[u32; 10])>,
+    new_key: &[u32; 14],
+    desc: &[u32; 16],
+) -> bool {
+    let same = |(old_key, old_view): (&[u32; 14], &[u32; 10])| {
+        same_texture(old_key, old_view, new_key, desc) || same_but_place(old_key, old_view, new_key, desc)
+    };
+    let kept = match class {
+        SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING => return true,
+        SHOWED_COPIED if mode >= 1 => old.is_some_and(same),
+        _ => false,
+    };
+    if kept {
+        SHOWN[SHOWN_KEPT_COPY + class].fetch_add(1, Relaxed);
+    }
+    kept
 }
 
 /// Whether a slot's view `old` (its resource description key and view
@@ -4994,5 +5071,56 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod keep_shown_tests {
+    use super::*;
+
+    fn key_2d(w: u32, h: u32, fmt: u32, mips: u32) -> [u32; 14] {
+        let mut k = [0u32; 14];
+        k[0] = 3;
+        k[4] = w;
+        k[6] = h;
+        k[7] = (mips << 16) | 1;
+        k[8] = fmt;
+        k
+    }
+
+    fn view_2d(fmt: u32, dim: u32) -> [u32; 10] {
+        let mut v = [0u32; 10];
+        v[0] = fmt;
+        v[1] = dim;
+        v[5] = u32::MAX;
+        v
+    }
+
+    fn desc_2d(fmt: u32, dim: u32) -> [u32; 16] {
+        let mut d = [0u32; 16];
+        d[0] = fmt;
+        d[1] = dim;
+        d[5] = u32::MAX;
+        d
+    }
+
+    /// (Yahia Kemari's test of 21a9b14, without mode 2.)
+    #[test]
+    fn keep_shown_swap_policy() {
+        let ok = key_2d(512, 512, 71, 9);
+        let nk = key_2d(1024, 1024, 98, 10);
+        let ov_bc1 = view_2d(71, 4);
+        let nd_bc1 = desc_2d(71, 4);
+        let nd_bc7 = desc_2d(98, 4);
+        // As before at 0: in place, moved and empty slots held; swaps made.
+        assert!(should_keep_swap(0, SHOWED_IN_PLACE, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
+        assert!(should_keep_swap(0, SHOWED_NOTHING, None, &nk, &nd_bc7));
+        assert!(!should_keep_swap(0, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
+        assert!(!should_keep_swap(0, SHOWED_COPIED, Some((&ok, &ov_bc1)), &ok, &nd_bc1));
+        // 1: a copied record of the same texture held; never another texture.
+        assert!(should_keep_swap(1, SHOWED_COPIED, Some((&ok, &ov_bc1)), &ok, &nd_bc1));
+        assert!(!should_keep_swap(1, SHOWED_OTHER, Some((&ok, &ov_bc1)), &nk, &nd_bc1));
+        assert!(!should_keep_swap(1, SHOWED_COPIED, Some((&ok, &ov_bc1)), &nk, &nd_bc7));
+        assert!(!should_keep_swap(1, SHOWED_COPIED, None, &ok, &nd_bc1));
     }
 }
