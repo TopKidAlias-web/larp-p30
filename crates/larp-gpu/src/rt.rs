@@ -243,10 +243,31 @@ fn make_ready() -> Option<Ready> {
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    // `LARP_RT_COUNTS_CARD` (on unless `0`/`off`): outside a diagnostics
+    // build (the only reader of the counts on the CPU) the counts buffer is
+    // in the card's memory, not mapped system memory: the replacement
+    // shaders add to it every wave, and atomics over PCIe serialise (larp
+    // PR #2335: one dispatch 4.15 -> 0.19 ms, graphics queue -4.6 ms a frame
+    // on a 5070 Ti). A committed buffer starts zeroed, as the mapped one was
+    // made; nothing on the CPU writes it after.
+    #[cfg(not(feature = "diagnostics"))]
+    let counts_card = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        crate::perf_flags::env_bool(&ON, "LARP_RT_COUNTS_CARD", "ray-tracing counts buffer in card memory")
+    };
+    #[cfg(feature = "diagnostics")]
+    let counts_card = false;
+    let (counts, data) = if counts_card {
+        (host.uav_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?, std::ptr::null_mut::<u8>())
+    } else {
+        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+        // SAFETY: the mapping of a buffer of that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
+        (counts, data)
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = data;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
