@@ -316,6 +316,23 @@ fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
 }
 
+/// Whether [`written`] keeps its per-announcement [`COUNTS`] (copies queued
+/// by event, ranges refused) and times its lock section ([`HELD_US`]). Only
+/// [`line`], a DEBUG line, reads them, so under `LARP_FEED_QUIET` (default
+/// on; `=0` keeps them always) they are kept only while that line is
+/// enabled: every title thread's announcement otherwise did two clock reads
+/// and three or more read-modify-writes on counters all threads share, for
+/// nothing. What is copied, and when, is the same either way.
+#[inline]
+fn tallied() -> bool {
+    static QUIET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !crate::perf_flags::env_bool(
+        &QUIET,
+        "LARP_FEED_QUIET",
+        "fed heap announcements counted and timed only while their debug line is on",
+    ) || tracing::enabled!(tracing::Level::DEBUG)
+}
+
 /// Upload buffers made for the feed since the start: arenas, buffers of
 /// their own; and their bytes.
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -535,7 +552,8 @@ fn written_sharded(address: usize, end: usize, event: Event, start: usize, stop:
     let mut refused = false;
     loop {
         let mut s = shard();
-        let held = std::time::Instant::now();
+        let tally = tallied();
+        let held = tally.then(std::time::Instant::now);
         let now_gen = OWN_GEN.load(Ordering::Acquire);
         if s.own_gen != now_gen {
             s.own = OWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -549,8 +567,10 @@ fn written_sharded(address: usize, end: usize, event: Event, start: usize, stop:
             match queue_into(staging, queued, start, a, b, &mut made) {
                 Ok(()) => {
                     kept += b - a;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, (b - a) as u64);
+                    if tally {
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                    }
                 }
                 Err(want) => {
                     wanted = Some((want, a));
@@ -567,7 +587,9 @@ fn written_sharded(address: usize, end: usize, event: Event, start: usize, stop:
             count(REFUSED + 1, (passed - kept) as u64);
         }
         drop(s);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         drop(made.take());
         let Some((want, a)) = wanted else { return };
         match want.make() {
@@ -935,7 +957,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let tally = tallied();
+        let held = tally.then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -953,8 +976,10 @@ pub fn written(address: usize, len: usize, event: Event) {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
+                        if tally {
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                        }
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -978,7 +1003,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -2117,6 +2144,57 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 
 #[cfg(test)]
 mod tests {
+    /// `LARP_FEED_QUIET` unset and no subscriber with DEBUG on (as in a
+    /// release run at INFO): announcements are neither counted nor timed.
+    #[test]
+    fn announcements_are_not_tallied_while_their_line_is_off() {
+        if std::env::var_os("LARP_FEED_QUIET").is_some() {
+            return;
+        }
+        assert!(!tracing::enabled!(tracing::Level::DEBUG));
+        assert!(!super::tallied());
+    }
+
+    /// What the tally cost each announcement: two clock reads and three
+    /// read-modify-writes on counters shared by every announcing thread, with
+    /// 12 threads announcing at once (the title's recording threads), against
+    /// the same work without it. `cargo test --release -p larp-gpu --lib
+    /// tally_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn tally_cost() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static C: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+        const N: u64 = 400_000;
+        let run = |tally: bool| {
+            let t = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                for k in 0..12u64 {
+                    scope.spawn(move || {
+                        let mut x = k;
+                        for i in 0..N {
+                            let held = tally.then(std::time::Instant::now);
+                            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(i));
+                            if tally {
+                                C[(i % 9) as usize * 2].fetch_add(1, Ordering::Relaxed);
+                                C[(i % 9) as usize * 2 + 1].fetch_add(x & 0xfff, Ordering::Relaxed);
+                            }
+                            if let Some(held) = held {
+                                C[23].fetch_add(held.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            t.elapsed().as_secs_f64() * 1e9 / N as f64
+        };
+        for _ in 0..2 {
+            let on = run(true);
+            let off = run(false);
+            println!("per announcement, 12 threads at once: tallied {on:.1} ns, untallied {off:.1} ns of wall time per thread");
+        }
+    }
+
     /// [`take_all`]'s ordering at L25's scale: ~1,270 copies a send over
     /// the feed and 32 shards, as the old growth and stable sort against
     /// the merge. Items of `Queued`'s size. `--ignored --nocapture`.
