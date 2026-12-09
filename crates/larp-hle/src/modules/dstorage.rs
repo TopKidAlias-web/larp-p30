@@ -1325,7 +1325,14 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => {
+            let at = larp_gpu::stall::spikes_on().then(std::time::Instant::now);
+            let done = inflate(source, out).map_err(|hr| fail(request, hr, "zlib"));
+            if let Some(at) = at {
+                store::zlib_inflated(at.elapsed().as_micros() as u64);
+            }
+            done
+        }
     }
 }
 

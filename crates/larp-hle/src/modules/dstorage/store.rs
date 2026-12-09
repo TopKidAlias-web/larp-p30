@@ -541,14 +541,23 @@ impl Key {
 pub(crate) struct Wanted<'a> {
     key: Key,
     file: &'a FileId,
+    /// A request of zlib alone (`LARP_DSTORAGE_STORE_ZLIB`), counted apart.
+    zlib: bool,
 }
 
 /// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// zlib), or with `LARP_DSTORAGE_STORE_ZLIB` one of zlib alone, from a file
+/// the store can tell apart, while the store is open.
+///
+/// zlib alone was left out (its inflate thought a small part of the
+/// requests' time). L21's capture, a camera-turn burst: plain zlib inflate
+/// was 70.5% of the storage workers' samples (5,432 of 7,701), BCPack decode
+/// 0.1%; 1,300-2,400 reads queued, up to 97 ms waiting for a worker. A
+/// request's key holds its decoding bits (`Key::of`), so a zlib-only entry
+/// is never one of BCPack's; its bytes are what the inflate wrote, as a
+/// BCPack entry's are the decoder's. (Same lead: larp PR #3629.)
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if !stored_kind(request.options) {
         return None;
     }
     match STATE.load(Acquire) {
@@ -563,10 +572,88 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
         UNKNOWN_FILE.fetch_add(1, Relaxed);
         return None;
     };
+    zlib_line();
     Some(Wanted {
         key: Key::of(file, request),
         file,
+        zlib: request.options & BCPACK == 0,
     })
+}
+
+/// Whether requests of `options` are the store's kind: BCPack, and zlib
+/// alone under `LARP_DSTORAGE_STORE_ZLIB` (on unless `0`/`off`/`false`/`no`).
+fn stored_kind(options: u64) -> bool {
+    options & BCPACK != 0 || (options & ZLIB != 0 && store_zlib())
+}
+
+fn store_zlib() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_DSTORAGE_STORE_ZLIB").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Ok("0" | "off" | "false" | "no")
+        );
+        tracing::info!(on, "dstorage store: requests of zlib alone kept too (LARP_DSTORAGE_STORE_ZLIB)");
+        on
+    })
+}
+
+// Requests of zlib alone, since the last line ([`zlib_line`]): served from
+// the store (and MB), not found, kept for the writer (and MB), not kept
+// (its queue full), inflates run (`super::execute`'s plain zlib) and their
+// microseconds.
+const Z_HITS: usize = 0;
+const Z_HIT_BYTES: usize = 1;
+const Z_MISSES: usize = 2;
+const Z_KEPT: usize = 3;
+const Z_KEPT_BYTES: usize = 4;
+const Z_NOT_KEPT: usize = 5;
+const Z_INFLATES: usize = 6;
+const Z_INFLATE_US: usize = 7;
+static ZLIB_ONLY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// A plain zlib inflate of `us` microseconds ran (a request of zlib alone).
+pub(crate) fn zlib_inflated(us: u64) {
+    ZLIB_ONLY[Z_INFLATES].fetch_add(1, Relaxed);
+    ZLIB_ONLY[Z_INFLATE_US].fetch_add(us, Relaxed);
+}
+
+/// Under `LARP_SPIKE_MS`, every 5 s: the zlib-alone counts, per second.
+fn zlib_line() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !larp_gpu::stall::spikes_on() {
+        return;
+    }
+    let Ok(mut last) = LAST.try_lock() else { return };
+    let now = std::time::Instant::now();
+    let Some(then) = *last else {
+        *last = Some(now);
+        return;
+    };
+    let secs = now.duration_since(then).as_secs_f64();
+    if secs < 5.0 {
+        return;
+    }
+    *last = Some(now);
+    drop(last);
+    let z = ZLIB_ONLY.each_ref().map(|c| c.swap(0, Relaxed));
+    let per = |v: u64| v as f64 / secs;
+    tracing::info!(
+        "dstorage store, requests of zlib alone per second (LARP_DSTORAGE_STORE_ZLIB {}): served {:.0} ({:.1} MB), \
+         not found {:.0}, kept {:.0} ({:.1} MB), not kept (queue full) {:.0}; plain zlib inflates {:.0}, {:.1} ms; \
+         in the store {} entries, {:.2} GB",
+        if store_zlib() { "on" } else { "off" },
+        per(z[Z_HITS]),
+        per(z[Z_HIT_BYTES]) / 1e6,
+        per(z[Z_MISSES]),
+        per(z[Z_KEPT]),
+        per(z[Z_KEPT_BYTES]) / 1e6,
+        per(z[Z_NOT_KEPT]),
+        per(z[Z_INFLATES]),
+        per(z[Z_INFLATE_US]) / 1e3,
+        ENTRIES.load(Relaxed),
+        DATA_END.load(Relaxed) as f64 / 1e9,
+    );
 }
 
 /// Per-thread reader handle and reusable scratch buffer for cache hits.
@@ -665,12 +752,19 @@ impl Wanted<'_> {
     fn get_from(&self, store: &Store) -> Option<Stored> {
         let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
             MISSES.fetch_add(1, Relaxed);
+            if self.zlib {
+                ZLIB_ONLY[Z_MISSES].fetch_add(1, Relaxed);
+            }
             return None;
         };
         match self.read(store, loc) {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+                if self.zlib {
+                    ZLIB_ONLY[Z_HITS].fetch_add(1, Relaxed);
+                    ZLIB_ONLY[Z_HIT_BYTES].fetch_add(u64::from(loc.len), Relaxed);
+                }
                 Some(stored)
             }
             Err(Unread::NoReader) => {
@@ -737,7 +831,14 @@ impl Wanted<'_> {
         if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
+            if self.zlib {
+                ZLIB_ONLY[Z_NOT_KEPT].fetch_add(1, Relaxed);
+            }
             return None;
+        }
+        if self.zlib {
+            ZLIB_ONLY[Z_KEPT].fetch_add(1, Relaxed);
+            ZLIB_ONLY[Z_KEPT_BYTES].fetch_add(n, Relaxed);
         }
         Some(Kept(bytes.to_vec()))
     }
@@ -826,6 +927,16 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_kinds_are_bcpack_and_zlib_alone() {
+        // (The switch's default: on.)
+        assert!(stored_kind(BCPACK));
+        assert!(stored_kind(BCPACK | ZLIB));
+        assert_eq!(stored_kind(ZLIB), store_zlib());
+        assert!(!stored_kind(0));
+        assert!(!stored_kind(MEMORY_SOURCE));
+    }
 
     struct TempDir(PathBuf);
 
@@ -931,8 +1042,8 @@ mod tests {
             WriteOutcome::Stored
         ));
 
-        let w_small = Wanted { key: e_small.key, file: &file };
-        let w_large = Wanted { key: e_large.key, file: &file };
+        let w_small = Wanted { key: e_small.key, file: &file, zlib: false };
+        let w_large = Wanted { key: e_large.key, file: &file, zlib: false };
         assert_eq!(w_small.get_from(&store).expect("hit small").bytes(), small.as_slice());
         assert_eq!(w_large.get_from(&store).expect("hit large").bytes(), large.as_slice());
 
@@ -970,7 +1081,7 @@ mod tests {
         READER.with(|c| c.borrow_mut().scratch.clear());
         READER.with(|c| c.borrow_mut().scratch.shrink_to_fit());
 
-        let w_normal = Wanted { key: e_normal.key, file: &file };
+        let w_normal = Wanted { key: e_normal.key, file: &file, zlib: false };
         let first_ptr = {
             let s = w_normal.get_from(&store).expect("first read");
             assert_eq!(s.bytes(), normal.as_slice());
@@ -983,7 +1094,7 @@ mod tests {
         };
         assert_eq!(first_ptr, second_ptr, "steady-state cache hits must reuse the scratch buffer");
 
-        let w_outlier = Wanted { key: e_outlier.key, file: &file };
+        let w_outlier = Wanted { key: e_outlier.key, file: &file, zlib: false };
         {
             let s = w_outlier.get_from(&store).expect("outlier read");
             assert_eq!(s.bytes(), outlier.as_slice());
@@ -1003,7 +1114,7 @@ mod tests {
         let file = fake_file("G:\\data\\transient.rpf");
         let payload = vec![0x33u8; 4096];
         let entry = make_entry(&file, 0x400, payload.clone());
-        let wanted = Wanted { key: entry.key, file: &file };
+        let wanted = Wanted { key: entry.key, file: &file, zlib: false };
 
         // Before `data.bin` exists, `read` returns `NoReader` without permanently
         // poisoning the thread-local reader handle.
@@ -1043,8 +1154,8 @@ mod tests {
         let payload_at = loc_a.offset + (RECORD_HEAD + loc_a.path_len as usize) as u64;
         write_all_at(&files.data, &[0xFF], payload_at).expect("corrupt a");
 
-        let w_a = Wanted { key: e_a.key, file: &file };
-        let w_b = Wanted { key: e_b.key, file: &file };
+        let w_a = Wanted { key: e_a.key, file: &file, zlib: false };
+        let w_b = Wanted { key: e_b.key, file: &file, zlib: false };
         assert!(w_a.get_from(&store).is_none());
         assert!(!store.index.read().unwrap().contains_key(&e_a.key));
         assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
@@ -1072,7 +1183,7 @@ mod tests {
         let _files = load(&reloaded, &dir.0).expect("reload store");
         assert_eq!(reloaded.index.read().unwrap().len(), count);
         for &idx in &[0, INDEX_CHUNK_RECORDS - 1, INDEX_CHUNK_RECORDS, count - 1] {
-            let w = Wanted { key: keys[idx], file: &file };
+            let w = Wanted { key: keys[idx], file: &file, zlib: false };
             let got = w.get_from(&reloaded).expect("entry present");
             assert_eq!(got.bytes(), vec![(idx & 0xff) as u8; 64].as_slice());
         }
@@ -1095,7 +1206,7 @@ mod tests {
         let mut write_buf = Vec::new();
         append_entry(&store, &mut files, &entry, &mut write_buf).expect("seed");
         let loc = store.index.read().unwrap()[&entry.key];
-        let wanted = Wanted { key: entry.key, file: &file };
+        let wanted = Wanted { key: entry.key, file: &file, zlib: false };
         let iters = 1000usize;
 
         // Baseline read (old implementation: fresh `vec![0u8; need]` every hit).
@@ -1154,7 +1265,7 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
-                    let w = Wanted { key: entry.key, file: &file };
+                    let w = Wanted { key: entry.key, file: &file, zlib: false };
                     let mut local = 0u64;
                     for _ in 0..per_thread {
                         let st = w.get_from(&store).expect("hit");
