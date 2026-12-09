@@ -1288,6 +1288,12 @@ impl HostHeap {
         self.buffers.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// The key of the record title slot `index` was last made from (0:
+    /// null or left for later), for `crate::draw`'s `LARP_HEAP_SLOT_KINDS`.
+    pub(crate) fn made_key(&self, index: u32) -> u64 {
+        self.made.get(index as usize).map_or(0, |m| m.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {

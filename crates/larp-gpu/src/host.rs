@@ -16148,7 +16148,10 @@ impl Meter {
             }
             {
                 let w = crate::draw::WATCH_PASSES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-                let same = crate::draw::HEAP_PASS_SAME.swap(0, Ordering::Relaxed) as f64 / frames;
+                // Summed since the last line: over its frames (the slots
+                // looked at are over the last second's).
+                let same = crate::draw::HEAP_PASS_SAME.swap(0, Ordering::Relaxed) as f64 / line_frames.max(1.0);
+                crate::draw::slot_kinds_line(line_frames);
                 let line = format!(
                     "the heap pass per frame: {picked:.1} passes, {picked_ms:.2} ms, {picked_views:.0} slots looked at, \
                      {same:.0} of them left as they were (LARP_HEAP_PASS_SAME); with changes: {:.0} watched ranges, \
