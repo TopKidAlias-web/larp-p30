@@ -1057,7 +1057,10 @@ pub(crate) fn copy_line(frames: f64) {
     // With `LARP_CARD_TIMES` an INFO line: what the copy queue carries over the bus each frame.
     macro_rules! copy_say {
         ($($t:tt)*) => {
-            if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
+            // Also under `LARP_SPIKE_MS`: L16's render thread spent 29-34% of
+            // its samples recording these copies (`Runs::emit` →
+            // `CopyBufferRegion`); how many, of what, is what this says.
+            if crate::cardzones::times() || crate::stall::spikes_on() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
         };
     }
     copy_say!(
