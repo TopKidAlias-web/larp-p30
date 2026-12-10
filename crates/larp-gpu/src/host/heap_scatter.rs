@@ -390,8 +390,10 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Scatter> {
     let (root, pso) = pipeline(device)?;
     // SAFETY: plain object creation.
     let (queue, fence) = unsafe {
+        // `LARP_SIDE_QUEUES_HIGH`: high priority (scheduling only).
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            Priority: crate::perf_flags::side_queue_priority(),
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -410,6 +412,118 @@ static WAITED_COPY: AtomicU64 = AtomicU64::new(0);
 static COPY_WAITED: AtomicU64 = AtomicU64::new(0);
 /// The scatter fence's value each host queue was last told to wait for.
 static WAITED: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+
+/// `LARP_SCATTER_UNCHAINED=1` (L37, default off): the copy queue and the
+/// scatter queue are ordered against each other only where their work
+/// shares a buffer, instead of always (one timeline, as when the heap's
+/// copies were the copy queue's).
+///
+/// What each queue touches: a scatter reads upload memory of its own (the
+/// heap's staging arenas, its job lists) and writes one card buffer, the
+/// fed heap's ([`takes`]: all of a send's heap copies go to one buffer;
+/// `crate::heapfeed`'s is made once, placed over a heap of its own, so no
+/// other buffer aliases it). The copy queue reads upload memory and
+/// writes the card buffers its copies name. So a copy-queue list that
+/// names none of the buffers a scatter wrote ([`DSTS`]), and has no heap
+/// copy (a send the scatter left on the copy queue), cannot race a
+/// scatter: neither writes what the other reads or writes. Such lists go
+/// to the copy queue without the wait for earlier scatters
+/// ([`before_copy_queue`]), and a scatter waits for the copy queue only
+/// when a list sent there since its last such wait named one of those
+/// buffers or a heap copy ([`COPY_TOUCHED`]), or before any was known.
+///
+/// Kept as they are: every host queue still waits for both the copy queue
+/// and every scatter sent so far before its next submission
+/// (`Host::behind_copies`, [`behind`]), so no shader of the title reads
+/// either queue's bytes before they land, and submission `number` finishes
+/// only after both (lifetimes of the upload memory and lists unchanged).
+/// The copy queue still waits for the tiles' mappings. Each queue keeps
+/// its own order. Only the needless wait between the two side queues goes,
+/// so a scatter no longer queues behind unrelated buffer-object copies and
+/// the next copies no longer queue behind it.
+///
+/// Clean to flip (`LARP_AB`): while off, the buffers scatters write are
+/// noted all the same and every copy-queue list counts as one that touched
+/// them, so the first scatter after it is turned on waits for what was sent
+/// before.
+pub(super) fn unchained() -> bool {
+    static ON: larp_core::live::Live = larp_core::live::Live::new("LARP_SCATTER_UNCHAINED");
+    ON.on()
+}
+
+/// The card buffers a scatter was given to write (raw interface pointers),
+/// noted before the send's other copies go to the copy queue ([`takes`]).
+static DSTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Whether a list sent to the copy queue since the scatter queue last waited
+/// for it named a buffer of [`DSTS`] or held a heap copy. True at the start:
+/// nothing is known yet.
+static COPY_TOUCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Since the last frame line, with [`unchained`]: copy-queue sends that
+/// went without the wait for earlier scatters, and scatters that went
+/// without the wait for the copy queue.
+static UNCHAINED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether copies `(to, from, heap class)` touch a scatter's buffer of
+/// `dsts`: a heap copy, or a buffer of `dsts` read or written. With no
+/// scatter buffer known yet, yes.
+pub(super) fn copies_touch(dsts: &[usize], copies: impl IntoIterator<Item = (usize, usize, bool)>) -> bool {
+    if dsts.is_empty() {
+        return true;
+    }
+    copies.into_iter().any(|(to, from, heap)| heap || dsts.contains(&to) || dsts.contains(&from))
+}
+
+/// Ahead of a list of `copies` going to the copy queue (under the
+/// submission lock): the copy queue goes behind every scatter sent so far
+/// ([`copy_queue_behind`]), unless [`unchained`] and the copies touch no
+/// scatter's buffer ([`copies_touch`]); where they do, the next scatter
+/// waits for the copy queue.
+pub(super) fn before_copy_queue(host: &Host, copies: &[CopyRef<'_>]) {
+    if !unchained() {
+        COPY_TOUCHED.store(true, Ordering::Relaxed);
+        copy_queue_behind(host);
+        return;
+    }
+    let touch = {
+        let dsts = DSTS.lock().unwrap_or_else(|e| e.into_inner());
+        copies_touch(
+            &dsts,
+            copies.iter().map(|c| (c.to.as_raw() as usize, c.from.as_raw() as usize, matches!(c.class, CopyClass::Heap))),
+        )
+    };
+    if touch {
+        COPY_TOUCHED.store(true, Ordering::Relaxed);
+        copy_queue_behind(host);
+    } else {
+        UNCHAINED[0].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the scatter about to be sent (under the submission lock) waits
+/// for the copy queue: always, unless [`unchained`]; then only where a list
+/// sent there since the last such wait touched a scatter's buffer
+/// ([`COPY_TOUCHED`], cleared here: the wait covers every list sent so far).
+fn copy_wait_wanted() -> bool {
+    if !unchained() {
+        return true;
+    }
+    let wanted = COPY_TOUCHED.swap(false, Ordering::Relaxed);
+    if !wanted {
+        UNCHAINED[1].fetch_add(1, Ordering::Relaxed);
+    }
+    wanted
+}
+
+/// Notes `dst` as a buffer a scatter writes ([`DSTS`]).
+fn note_dst(dst: &ID3D12Resource) {
+    let raw = dst.as_raw() as usize;
+    let mut dsts = DSTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !dsts.contains(&raw) {
+        dsts.push(raw);
+    }
+}
 
 /// Since the last frame line: sends, pieces in, parts out, bytes written,
 /// bytes left out (a later piece wrote them), jobs, dispatches, sends left
@@ -484,6 +598,11 @@ pub(super) fn takes(host: &Host, copies: &[CopyRef<'_>]) -> bool {
         COUNTS[FALLBACKS].fetch_add(1, Ordering::Relaxed);
         return false;
     }
+    // Before the send's other copies go to the copy queue (they are checked
+    // against it, [`before_copy_queue`]).
+    if let Some(c) = copies.iter().find(|c| matches!(c.class, CopyClass::Heap)) {
+        note_dst(c.to);
+    }
     true
 }
 
@@ -548,10 +667,11 @@ pub(super) fn send(host: &Host, number: u64, heap: &[&CopyRef<'_>]) -> bool {
     JOB_STAGING.lock().unwrap_or_else(|e| e.into_inner()).taken(piece.arena, number);
     let own = piece.arena.is_none().then(|| piece.buffer.clone());
 
-    // Behind everything the copy queue was sent so far.
+    // Behind everything the copy queue was sent so far (with
+    // `LARP_SCATTER_UNCHAINED`, only where it touched a scatter's buffer).
     host.signal_copies();
     let copied = host.copy_sent.load(Ordering::Acquire);
-    if copied > WAITED_COPY.load(Ordering::Relaxed) {
+    if copy_wait_wanted() && copied > WAITED_COPY.load(Ordering::Relaxed) {
         WAITED_COPY.store(copied, Ordering::Relaxed);
         // SAFETY: a plain query; our queue and the copy queue's fence, at a
         // value whose signal is on the copy queue.
@@ -714,9 +834,11 @@ fn send_async(host: &Host, number: u64, heap: &[&CopyRef<'_>]) -> bool {
         COUNTS[FALLBACKS].fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    // Behind everything the copy queue was sent so far.
+    // Behind everything the copy queue was sent so far (with
+    // `LARP_SCATTER_UNCHAINED`, only where it touched a scatter's buffer:
+    // else no value, which the worker waits for as none).
     host.signal_copies();
-    let copied = host.copy_sent.load(Ordering::Acquire);
+    let copied = if copy_wait_wanted() { host.copy_sent.load(Ordering::Acquire) } else { 0 };
     let value = SENT.load(Ordering::Relaxed) + 1;
     let job = Job { number, value, copied, dst: heap[0].to.clone(), sources, pieces };
     if worker().lock().unwrap_or_else(|e| e.into_inner()).send(job).is_err() {
@@ -894,7 +1016,7 @@ pub(super) fn line(frames: f64) -> Option<String> {
         return None;
     }
     let n = |v: u64| v as f64 / frames;
-    Some(format!(
+    let mut text = format!(
         "the fed heap scatter per frame: {:.1} sends, {:.0} pieces in, {:.0} parts out ({:.2} MB, {:.2} MB left out \
          as later pieces wrote it), {:.0} jobs, {:.1} dispatches; {:.1} sends left on the copy queue",
         n(c[SENDS]),
@@ -905,7 +1027,17 @@ pub(super) fn line(frames: f64) -> Option<String> {
         n(c[JOBS]),
         n(c[DISPATCHES]),
         n(c[FALLBACKS]),
-    ))
+    );
+    if UNCHAINED.iter().any(|u| u.load(Ordering::Relaxed) > 0) {
+        let u: [u64; 2] = std::array::from_fn(|i| UNCHAINED[i].swap(0, Ordering::Relaxed));
+        text.push_str(&format!(
+            "; waits between the side queues left out (LARP_SCATTER_UNCHAINED): copy-queue lists not behind the \
+             scatters {:.1}, scatters not behind the copy queue {:.1}",
+            n(u[0]),
+            n(u[1]),
+        ));
+    }
+    Some(text)
 }
 
 #[cfg(test)]
@@ -923,6 +1055,115 @@ mod tests {
         }
         fn below(&mut self, n: u64) -> u64 {
             self.next() % n
+        }
+    }
+
+    #[test]
+    fn copies_touch_a_scatter_buffer_by_either_end_or_a_heap_copy() {
+        // Nothing known yet: yes.
+        assert!(copies_touch(&[], [(1, 2, false)]));
+        assert!(copies_touch(&[], []));
+        let dsts = [7usize];
+        assert!(!copies_touch(&dsts, []));
+        assert!(!copies_touch(&dsts, [(1, 2, false), (3, 4, false)]));
+        assert!(copies_touch(&dsts, [(1, 2, false), (7, 4, false)]), "writes the heap's buffer");
+        assert!(copies_touch(&dsts, [(1, 7, false)]), "reads the heap's buffer");
+        assert!(copies_touch(&dsts, [(1, 2, true)]), "a heap copy left on the copy queue");
+    }
+
+    /// `LARP_SCATTER_UNCHAINED`'s ordering against the chained one: sends of
+    /// buffer copies (some into the heap's buffer, some heap copies left on
+    /// the copy queue) and scatters, the waits between the two queues made by
+    /// the same rules as [`before_copy_queue`] and [`copy_wait_wanted`], run
+    /// in random orders the waits and each queue's own order allow. Every
+    /// order leaves every buffer as the submission order does.
+    #[test]
+    fn unchained_side_queues_leave_every_buffer_as_the_chained_order() {
+        const BUFFERS: usize = 4; // buffer 0 is the heap's
+        const BYTES: usize = 16;
+        #[derive(Clone)]
+        struct Op {
+            scatter: bool,
+            writes: Vec<(usize, usize, u8)>,
+            after: Vec<usize>,
+        }
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..400 {
+            // The program, in submission order, with its waits.
+            let mut ops: Vec<Op> = Vec::new();
+            let mut dsts: Vec<usize> = Vec::new();
+            let mut touched = true;
+            let mut value = 1u8;
+            for _ in 0..(2 + rng.below(10)) {
+                let heap_send = rng.below(3) != 0;
+                let scatter_taken = heap_send && rng.below(5) != 0;
+                if scatter_taken && !dsts.contains(&0) {
+                    dsts.push(0); // [`takes`] notes it before the send's copies
+                }
+                // The send's copies on the copy queue: (to, from, heap class).
+                let mut copies: Vec<(usize, usize, bool)> = Vec::new();
+                let mut writes = Vec::new();
+                for _ in 0..rng.below(4) {
+                    let to = rng.below(BUFFERS as u64) as usize;
+                    copies.push((to, 100, false));
+                    writes.push((to, rng.below(BYTES as u64) as usize, value));
+                    value = value.wrapping_add(1);
+                }
+                if heap_send && !scatter_taken {
+                    copies.push((0, 101, true));
+                    writes.push((0, rng.below(BYTES as u64) as usize, value));
+                    value = value.wrapping_add(1);
+                }
+                if !copies.is_empty() {
+                    let mut after = Vec::new();
+                    if copies_touch(&dsts, copies.iter().copied()) {
+                        touched = true;
+                        after.extend((0..ops.len()).filter(|&i| ops[i].scatter));
+                    }
+                    ops.push(Op { scatter: false, writes, after });
+                }
+                if scatter_taken {
+                    let mut after = Vec::new();
+                    if std::mem::replace(&mut touched, false) {
+                        after.extend((0..ops.len()).filter(|&i| !ops[i].scatter));
+                    }
+                    let writes = (0..1 + rng.below(3))
+                        .map(|_| {
+                            let w = (0, rng.below(BYTES as u64) as usize, value);
+                            value = value.wrapping_add(1);
+                            w
+                        })
+                        .collect();
+                    ops.push(Op { scatter: true, writes, after });
+                }
+            }
+            let run = |order: &[usize]| {
+                let mut mem = [[0u8; BYTES]; BUFFERS];
+                for &i in order {
+                    for &(b, k, v) in &ops[i].writes {
+                        mem[b][k] = v;
+                    }
+                }
+                mem
+            };
+            let chained = run(&(0..ops.len()).collect::<Vec<_>>());
+            for _ in 0..20 {
+                // Each queue in its own order; the other queue's lists only
+                // behind the waits.
+                let mut done = vec![false; ops.len()];
+                let mut order = Vec::new();
+                while order.len() < ops.len() {
+                    let ready: Vec<usize> = [false, true]
+                        .into_iter()
+                        .filter_map(|q| (0..ops.len()).find(|&i| !done[i] && ops[i].scatter == q))
+                        .filter(|&i| ops[i].after.iter().all(|&a| done[a]))
+                        .collect();
+                    let i = ready[rng.below(ready.len() as u64) as usize];
+                    done[i] = true;
+                    order.push(i);
+                }
+                assert_eq!(run(&order), chained, "order {order:?}");
+            }
         }
     }
 

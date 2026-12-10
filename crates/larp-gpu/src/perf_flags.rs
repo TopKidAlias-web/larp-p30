@@ -107,6 +107,30 @@ fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
     })
 }
 
+/// `LARP_SIDE_QUEUES_HIGH=1` (L37, default off): the copy queue and the fed
+/// heap scatter's compute queue are made at `D3D12_COMMAND_QUEUE_PRIORITY_HIGH`
+/// instead of normal. Every submission of the graphics queue waits on the
+/// card for both (`Host::behind_copies`); run34/run35 traces show the
+/// graphics queue held behind them 0.23-0.51 ms a frame while their lists
+/// shared the card with the graphics queue's. Scheduling only: the same
+/// lists, waits and signals, so the same bytes and pixels.
+#[inline]
+pub(crate) fn side_queues_high() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(&ON, "LARP_SIDE_QUEUES_HIGH", "copy and fed heap scatter queues at high priority")
+}
+
+/// The priority a side queue (copy, fed heap scatter) is made with:
+/// [`side_queues_high`]'s.
+pub(crate) fn side_queue_priority() -> i32 {
+    side_queue_priority_for(side_queues_high())
+}
+
+fn side_queue_priority_for(high: bool) -> i32 {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL};
+    if high { D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0 }
+}
+
 /// `LARP_STEP_PLAN_SKIP=1`: a list's submission-time steps skip the card
 /// plan's per-step lookup when the submission planned nothing for the card
 /// (`crate::host`'s `run_deferred`).
@@ -184,6 +208,13 @@ mod tests {
         assert!(flag_on(Some(OsStr::new("1"))));
         assert!(flag_on(Some(OsStr::new("on"))));
         assert!(flag_on(Some(OsStr::new(""))));
+    }
+
+    #[test]
+    fn side_queues_are_normal_priority_unless_asked_for() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL};
+        assert_eq!(super::side_queue_priority_for(false), D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0);
+        assert_eq!(super::side_queue_priority_for(true), D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0);
     }
 
     #[test]

@@ -606,9 +606,64 @@ fn written_sharded(address: usize, end: usize, event: Event, start: usize, stop:
 
 /// Every copy queued so far, the feed's (`feed`, locked by the caller) and
 /// every shard's, their staging pieces taken by submission `number`, in
+/// ticket order, all of one moment: with every shard's lock held, so that
+/// of two copies over the same bytes the earlier ticket's is never left
+/// behind for a later send (`LARP_HEAP_EARLY`). No one else holds two of
+/// these locks at a time.
+fn take_all_at_once(feed: &mut Feed, number: u64) -> Vec<Queued> {
+    let mut shards: [std::sync::MutexGuard<'_, Shard>; SHARDS] =
+        std::array::from_fn(|i| SHARD[i].lock().unwrap_or_else(|e| e.into_inner()));
+    let mut runs: Vec<Vec<Queued>> = Vec::new();
+    for s in &mut shards {
+        if s.queued.is_empty() {
+            continue;
+        }
+        let queued = std::mem::take(&mut s.queued);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| s.staging.taken(arena, number));
+        runs.push(queued);
+    }
+    let all = std::mem::take(&mut feed.queued);
+    drop(shards);
+    take_queued_pieces(&all, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+    runs.push(all);
+    merge_by_key(runs, |q| q.seq)
+}
+
+/// `LARP_HEAP_EARLY`: a submission sends the copies queued so far as soon
+/// as it has the submission lock ([`send`] from `Host::submit`), and those
+/// queued while it is prepared where they were always sent, ahead of its
+/// lists.
+///
+/// The same card: a submission's queue waited on the card for copies that
+/// left the CPU at the end of its preparing, microseconds before its own
+/// lists; those known before preparing began can land meanwhile. Nothing
+/// else moves: a copy's bytes were taken when the title announced them,
+/// the sends stay in ticket order under the submission lock, and every
+/// host queue still waits for all of them before the submission's lists
+/// (`Host::behind_copies`). The copies go out later than the lists of the
+/// submission before, as they always did.
+///
+/// With it every take is of all shards at one moment ([`take_all_at_once`]):
+/// a take a shard at a time may hold a copy and not one of an earlier
+/// ticket over the same bytes, queued in a shard it had passed, which the
+/// next send would then write over the newer bytes; twice the sends would
+/// be twice the chances.
+///
+/// Clean to flip: asked at each submission, and the copies not sent early
+/// are sent where they always were.
+pub(crate) fn early() -> bool {
+    static ON: larp_core::live::Live = larp_core::live::Live::new("LARP_HEAP_EARLY");
+    ON.on()
+}
+
+/// Every copy queued so far, the feed's (`feed`, locked by the caller) and
+/// every shard's, their staging pieces taken by submission `number`, in
 /// ticket order.
 fn take_all(feed: &mut Feed, number: u64) -> Vec<Queued> {
     QUEUED.store(false, Ordering::Release);
+    if early() && shards_on() {
+        return take_all_at_once(feed, number);
+    }
     let mut all = std::mem::take(&mut feed.queued);
     take_queued_pieces(&all, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
     if shards_on() && merge_on() {
