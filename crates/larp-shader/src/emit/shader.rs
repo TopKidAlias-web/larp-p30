@@ -313,6 +313,10 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// Where a mesh shader's code asks for its outputs (`s_sendmsg`
+    /// GS_ALLOC_REQ): the block, and the request if it is known
+    /// (vertices | primitives << 12).
+    pub mesh_allocs: Vec<(usize, Option<V>)>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -410,6 +414,7 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_allocs: Vec::new(),
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -839,6 +844,14 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Before the clean-up, which would drop the request as unused.
+        if let (Some(mesh), &[(block, Some(request))], Some([threads, 1, 1])) =
+            (self.mesh, self.mesh_allocs.as_slice(), self.threads)
+            && mesh.topology == 2
+            && mesh.max_primitives <= threads
+        {
+            self.m.fit_mesh_counts(block, request, [mesh.max_vertices, mesh.max_primitives]);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).

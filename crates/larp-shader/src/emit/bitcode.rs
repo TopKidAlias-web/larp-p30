@@ -933,6 +933,155 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    /// Gives a mesh shader's host outputs the program's own counts in place of
+    /// the declared maxima (`Lower::mesh_prologue`): the console's request
+    /// `request` (vertices | primitives << 12), which lane 0 alone sends in
+    /// block `alloc`, as the arguments of the one `setMeshOutputCounts`. The
+    /// call goes to the end of the closest block above `alloc` that every
+    /// lane runs, once, and that comes before every output write; the host
+    /// takes the values of the group's first lane, which is the lane that
+    /// sends the request. What the request is made of there must be plain
+    /// arithmetic on values known by then. Returns whether it did; anything
+    /// else leaves the program as it was.
+    pub(crate) fn fit_mesh_counts(&mut self, alloc: usize, request: V, most: [u32; 2]) -> bool {
+        use std::collections::{HashMap, HashSet};
+        let (rpo, _, idom) = self.analyze();
+        let reached: HashSet<usize> = rpo.iter().copied().collect();
+        if !reached.contains(&alloc) || !self.blocks[0].phis.is_empty() {
+            return false;
+        }
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if idom[b] == b {
+                return false;
+            }
+            b = idom[b];
+        };
+        // The prologue's call and its culls, all in the entry block, and
+        // the program's own output writes.
+        let (mut counts, mut culls, mut writes) = (Vec::new(), Vec::new(), Vec::new());
+        let mut home: HashMap<u32, usize> = HashMap::new();
+        for &b in &rpo {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                home.insert(i, b);
+                let Op::Call(_, args) = &self.insts[i as usize].op else { continue };
+                match args.first().and_then(|&a| self.int_value(a)) {
+                    Some(168) => counts.push((b, i)),
+                    Some(169) if b == 0 && args[2..].iter().all(|&a| self.int_value(a) == Some(0)) => culls.push(i),
+                    Some(169 | 171 | 172) => writes.push(b),
+                    _ => {}
+                }
+            }
+        }
+        let (&[(0, call)], &[cull]) = (counts.as_slice(), culls.as_slice()) else {
+            return false;
+        };
+        // Every lane runs `b`: with it gone no end is reached. Once: it
+        // cannot be reached from itself.
+        let meets = |m: &Self, b: usize| {
+            let walk = |from: Vec<usize>, without: Option<usize>| {
+                let mut seen = HashSet::new();
+                let mut stack = from;
+                while let Some(x) = stack.pop() {
+                    if Some(x) != without && seen.insert(x) {
+                        stack.extend(successors(m.blocks[x].term).iter().copied());
+                    }
+                }
+                seen
+            };
+            let around = walk(vec![0], Some(b));
+            let after = walk(successors(m.blocks[b].term).to_vec(), None);
+            !around.iter().any(|&x| successors(m.blocks[x].term).is_empty()) && !after.contains(&b)
+        };
+        let mut at = alloc;
+        let at = loop {
+            if at == 0 {
+                return false;
+            }
+            at = idom[at];
+            if writes.iter().all(|&w| w != at && dominates(at, w)) && meets(self, at) {
+                break at;
+            }
+        };
+        // The arithmetic to repeat there, operands first.
+        let effects = self.effects();
+        let mut copies: Vec<u32> = Vec::new();
+        let mut stack = vec![(request, false)];
+        while let Some((v, done)) = stack.pop() {
+            let V::Inst(i) = v else { continue };
+            if done {
+                if !copies.contains(&i) {
+                    copies.push(i);
+                }
+                continue;
+            }
+            let Some(&b) = home.get(&i) else { return false };
+            if dominates(b, at) || copies.contains(&i) {
+                continue;
+            }
+            if self.class(&effects, i) != opt::Effect::Pure || copies.len() > 64 {
+                return false;
+            }
+            stack.push((v, true));
+            for_each_operand(&self.insts[i as usize].op, |x| stack.push((x, false)));
+        }
+
+        // All known: change the program.
+        let mut made: HashMap<u32, V> = HashMap::new();
+        for i in copies {
+            let Inst { ty, mut op } = self.insts[i as usize].clone();
+            map_operands(&mut op, |x| {
+                if let V::Inst(o) = *x
+                    && let Some(&new) = made.get(&o)
+                {
+                    *x = new;
+                }
+            });
+            let new = self.push(at, ty, op);
+            made.insert(i, new);
+        }
+        let request = match request {
+            V::Inst(i) => made.get(&i).copied().unwrap_or(request),
+            other => other,
+        };
+        let (low, twelve) = (self.i32(0xFFF), self.i32(12));
+        let vertices = self.bin(at, Bin::And, request, low);
+        let high = self.bin(at, Bin::LShr, request, twelve);
+        let primitives = self.bin(at, Bin::And, high, low);
+        let [vertices, primitives] = [(vertices, most[0]), (primitives, most[1])].map(|(x, most)| {
+            let most = self.i32(most);
+            let fits = self.cmp(at, pred::IULT, x, most);
+            self.select(at, fits, x, most)
+        });
+        if let Op::Call(_, args) = &mut self.insts[call as usize].op {
+            args[1] = vertices;
+            args[2] = primitives;
+        }
+        let Op::Call(_, args) = &self.insts[cull as usize].op else { unreachable!() };
+        let lane = args[1];
+        self.blocks[0].body.retain(|&i| i != call && i != cull);
+        self.blocks[at].body.push(call);
+        // The lane culls its primitive if the group has it.
+        let has = self.cmp(at, pred::IULT, lane, primitives);
+        let (then, rest) = (self.new_block(), self.new_block());
+        let term = self.blocks[at].term.replace(Term::CondBr(has, then, rest));
+        self.blocks[then].body.push(cull);
+        self.terminate(then, Term::Br(rest));
+        self.blocks[rest].term = term;
+        for &s in successors(term).iter() {
+            for p in self.blocks[s].phis.clone() {
+                if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                    for (_, from) in inc.iter_mut().filter(|x| x.1 == at) {
+                        *from = rest;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Waves of 32 (`Shader::try_fold_mesh_wave32`): folds a `32 * passes`-thread mesh shader
     /// (`passes in 2..=4`) into a single 32-lane warp (`[32, 1, 1]`) executing `passes`
     /// iterations (`flat = lane + iter * 32`), hoisting `setMeshOutputCounts`, `lane`, and

@@ -7709,6 +7709,11 @@ impl<'a> Lower<'a> {
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
                 Ok(())
             }
+            Fields::Sopp { imm } if name == "s_sendmsg" && self.s.mesh.is_some() && imm & 0xF == GS_ALLOC_REQ => {
+                let m0 = inst.read(Reg::S(crate::ir::M0)).and_then(|v| self.i32_of(v).ok());
+                self.s.mesh_allocs.push((self.cur, m0));
+                Ok(())
+            }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
