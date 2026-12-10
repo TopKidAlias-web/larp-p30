@@ -53,7 +53,13 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    // Measurement only: a shorter clock than the title's 60, so a fast view is not read as 16.7 ms.
+    let interval = std::env::var("LARP_FRAME_INTERVAL_US")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|us| (2_000..=100_000).contains(us))
+        .map_or(interval, Duration::from_micros);
+    tracing::info!(?interval, "frame interval: asked by the title (or LARP_FRAME_INTERVAL_US)");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
