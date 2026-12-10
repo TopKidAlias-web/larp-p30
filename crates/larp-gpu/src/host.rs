@@ -3670,6 +3670,29 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
+/// Copies whose card buffer is the layer's
+/// (`crate::shadow::Shadow::only_held`), for lists to hold all of at once
+/// ([`HostList::hold_set`]).
+pub(crate) struct HeldSet {
+    copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Those of buffer objects, by place in `copies`.
+    objects: Vec<usize>,
+}
+
+impl HeldSet {
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn new(copies: Vec<std::sync::Arc<crate::shadow::Shadow>>) -> HeldSet {
+        debug_assert!(copies.iter().all(|c| c.only_held()));
+        let objects = (0..copies.len()).filter(|&i| copies[i].object().is_some()).collect();
+        HeldSet { copies, objects }
+    }
+
+    /// The copies, by pointer.
+    fn keys(&self) -> impl Iterator<Item = usize> + '_ {
+        self.copies.iter().map(|c| std::sync::Arc::as_ptr(c) as usize)
+    }
+}
+
 /// Places of a list's `held_lately`: all of them with
 /// `LARP_HELD_LATELY_WIDE` (the default), else the first
 /// [`HELD_LATELY_NARROW`] only, as before the switch.
@@ -5161,6 +5184,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Such copies held many at once ([`HostList::hold_set`]); a copy may be
+    /// in `copies_held` too.
+    held_sets: Vec<std::sync::Arc<HeldSet>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -5664,6 +5690,7 @@ impl Deferred {
             kept_ids,
             bound_pipelines,
             copies_held,
+            held_sets,
             held,
             refreshed,
             refresh_spans,
@@ -5694,6 +5721,7 @@ impl Deferred {
         kept_ids.reuse();
         bound_pipelines.reuse();
         copies_held.reuse();
+        held_sets.reuse();
         held.reuse();
         refreshed.reuse();
         refresh_spans.reuse();
@@ -6425,6 +6453,9 @@ impl Touch {
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
+                }
+                for set in &deferred.held_sets {
+                    t.held.extend(set.keys());
                 }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -13527,6 +13558,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_sets.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -14281,6 +14313,23 @@ impl HostList {
         first
     }
 
+    /// Holds every copy of `set` until the list is reset, as a
+    /// [`HostList::hold_copy`] of each does, by one count of the set; and
+    /// notes the use of each buffer object a write lock is open on now
+    /// ([`crate::shadow::Shadow::owned_use`]).
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn hold_set(&self, set: &std::sync::Arc<HeldSet>) {
+        let mut deferred = self.deferred();
+        for &i in &set.objects {
+            if let Some(object) = set.copies[i].object()
+                && object.lock_open()
+            {
+                Self::note_open_use_locked(&mut deferred, object);
+            }
+        }
+        deferred.held_sets.push(set.clone());
+    }
+
     /// [`HostList::hold_copy`] with the list's lock over `deferred` held
     /// (`places`: [`lately_places`]; no diagnostics). Whether this was the
     /// list's first hold of it.
@@ -14416,6 +14465,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_sets.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -16150,6 +16200,12 @@ impl Meter {
                 let w = crate::draw::WATCH_PASSES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
                 // Summed since the last line: over its frames (the slots
                 // looked at are over the last second's).
+                let [by_set, sets] = crate::draw::HELD_SETS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+                if by_set != 0 {
+                    tracing::info!(
+                        "heap pass: {by_set} passes held their copies by a kept set, {sets} sets made (LARP_HEAP_HELD_SET)"
+                    );
+                }
                 let same = crate::draw::HEAP_PASS_SAME.swap(0, Ordering::Relaxed) as f64 / line_frames.max(1.0);
                 crate::draw::slot_kinds_line(line_frames);
                 let line = format!(
@@ -20372,7 +20428,9 @@ mod refresh_batch_tests {
     fn state(list: &HostList) -> (Vec<usize>, Vec<usize>, Vec<(usize, usize, usize)>, Vec<(usize, usize, usize)>, Vec<(usize, usize, usize)>) {
         let d = list.deferred();
         let mut held: Vec<usize> = d.copies_held.keys().copied().collect();
+        held.extend(d.held_sets.iter().flat_map(|s| s.keys()));
         held.sort_unstable();
+        held.dedup();
         let lately = list.held_lately.iter().map(|a| a.load(Ordering::Relaxed)).collect();
         let steps = d
             .copies
@@ -20387,6 +20445,96 @@ mod refresh_batch_tests {
         let mut spans: Vec<_> = d.refresh_spans.iter().map(|(&k, v)| (k, v.1, v.2)).collect();
         spans.sort_unstable();
         (held, lately, steps, refreshed, spans)
+    }
+
+    fn stand_ins(n: u64) -> (ID3D12Resource, Vec<Arc<crate::shadow::Shadow>>) {
+        let (list, _) = pix_test_support::mock_host_list();
+        // SAFETY: as in the test below.
+        let buffer: ID3D12Resource = unsafe { std::mem::transmute(list.list.clone()) };
+        let copies = (0..n)
+            .map(|i| Arc::new(crate::shadow::Shadow::for_test(buffer.clone(), 0x1000_0000 + i * 0x10_0000, 0x8_0000, true)))
+            .collect();
+        (buffer, copies)
+    }
+
+    /// A list that holds a set holds what one ask per copy has it hold, and
+    /// lets go of it with the rest.
+    #[test]
+    fn a_held_set_is_its_copies_held_one_by_one() {
+        let (one, _) = pix_test_support::mock_host_list();
+        let (set, _) = pix_test_support::mock_host_list();
+        let (buffer, copies) = stand_ins(500);
+        for c in &copies {
+            one.hold_copy(c);
+        }
+        let held = Arc::new(HeldSet::new(copies.clone()));
+        set.hold_set(&held);
+        // Asked again by a draw of the list.
+        set.hold_copy(&copies[3]);
+        assert_eq!(state(&one).0, state(&set).0);
+        assert!(!set.untouched());
+        let keys = |l: &HostList| {
+            let t = Touch::of(&[l], None, &PreludeNotes::default(), 0);
+            let mut k: Vec<usize> = t.held.into_iter().collect();
+            k.sort_unstable();
+            k
+        };
+        assert_eq!(keys(&one), keys(&set), "the order between the host queues reads the same copies");
+        // The set's maker lets go: the list still holds every copy.
+        drop(held);
+        let counts: Vec<usize> = copies.iter().map(Arc::strong_count).collect();
+        assert!(counts.iter().all(|&n| n >= 3));
+        set.deferred().clear();
+        assert!(copies.iter().all(|c| Arc::strong_count(c) == 2), "one's hold and ours");
+        assert!(state(&set).0.is_empty());
+        one.deferred().clear();
+        copies.into_iter().for_each(std::mem::forget);
+        std::mem::forget(buffer);
+    }
+
+    /// `cargo test --release -- --ignored held_set_cost --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn held_set_cost() {
+        const N: usize = 6400;
+        let (list, _) = pix_test_support::mock_host_list();
+        let (buffer, copies) = stand_ins(N as u64);
+        let mut took = [const { Vec::new() }; 6];
+        // Between passes other work takes the caches: 64 MB walked.
+        let mut other = vec![1u64; 8 << 20];
+        let held = Arc::new(HeldSet::new(copies.clone()));
+        for _ in 0..150 {
+            for way in 0..3 {
+                other.iter_mut().for_each(|v| *v = v.wrapping_mul(3));
+                let at = std::time::Instant::now();
+                if way == 0 {
+                    let spans: Vec<(Arc<crate::shadow::Shadow>, u64, u64)> =
+                        copies.iter().map(|c| (c.clone(), c.start_for_test(), 64)).collect();
+                    let mut batch = Vec::with_capacity(N);
+                    for (c, a, n) in &spans {
+                        batch.push(c.batched(*a, *n, Ask::sized(Who::HeapViews, *n)));
+                    }
+                    list.refresh_batch(batch);
+                } else if way == 1 {
+                    list.hold_set(&held);
+                } else {
+                    // The set made anew (a copy more or fewer).
+                    list.hold_set(&Arc::new(HeldSet::new(copies.clone())));
+                }
+                took[way].push(at.elapsed().as_secs_f64() * 1e3);
+                other.iter_mut().for_each(|v| *v = v.wrapping_mul(3));
+                let at = std::time::Instant::now();
+                list.deferred().clear();
+                took[way + 3].push(at.elapsed().as_secs_f64() * 1e3);
+                list.held_lately.iter().for_each(|a| a.store(0, Ordering::Relaxed));
+            }
+        }
+        for (name, t) in ["pass as before", "pass, kept set", "pass, set made anew", "clear as before", "clear, kept set", "clear, set made anew"].iter().zip(&mut took) {
+            t.sort_by(f64::total_cmp);
+            println!("{name}: median {:.4} ms, p90 {:.4}", t[t.len() / 2], t[t.len() * 9 / 10]);
+        }
+        copies.into_iter().for_each(std::mem::forget);
+        std::mem::forget((held, buffer));
     }
 
     /// `HostList::refresh_batch` leaves a list as one `Shadow::refresh` per

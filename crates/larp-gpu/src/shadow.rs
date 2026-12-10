@@ -2115,6 +2115,11 @@ impl Shadow {
         self.owned
     }
 
+    /// The buffer object whose copy this is, if it is one's.
+    pub(crate) fn object(&self) -> Option<&Arc<crate::bufobj::Object>> {
+        self.uploaded.as_ref()
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -2231,6 +2236,11 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), 0, start, len);
         shadow.owned = owned;
         shadow
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_for_test(&self) -> u64 {
+        self.start
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):

@@ -1745,7 +1745,26 @@ struct Picks {
     /// the pass asked for the lock (`LARP_HEAP_PASS_AHEAD`): the next look
     /// looks at them with its own.
     pending: Vec<u32>,
+    /// `LARP_HEAP_HELD_SET`: the copies of `spans`, parted as the pass asks
+    /// them; made anew once `spans` gained or lost one (`spans_changed`).
+    parted: Option<Parted>,
+    spans_changed: bool,
 }
+
+/// [`Picks::parted`]: the copies lists only hold, as one set, and the rest
+/// (those to refresh), by their keys in `spans`.
+struct Parted {
+    held: std::sync::Arc<crate::host::HeldSet>,
+    rest: Vec<usize>,
+}
+
+/// `LARP_HEAP_HELD_SET` (default off): the heap pass holds the copies its
+/// views read by one count of a set kept from pass to pass, instead of two
+/// counts and a hash entry of each copy (some 6,400) at every pass.
+static HELD_SET: larp_core::live::Live = larp_core::live::Live::new("LARP_HEAP_HELD_SET");
+
+/// The passes that held by a kept set, and the sets made.
+pub(crate) static HELD_SETS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
@@ -2447,6 +2466,40 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl Picks {
+    /// What a pass asks of its list: the set of the copies it only holds
+    /// (with `LARP_HEAP_HELD_SET`; none without), and every other copy with
+    /// the span its views cover.
+    #[allow(clippy::type_complexity)]
+    fn asked(
+        &mut self,
+        as_set: bool,
+    ) -> (Option<std::sync::Arc<crate::host::HeldSet>>, Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>) {
+        let of = |span: &Span| {
+            let (from, to) = span.bounds()?;
+            Some((span.shadow.clone(), from, to))
+        };
+        if !as_set {
+            self.parted = None;
+            return (None, self.spans.values().filter_map(of).collect());
+        }
+        if std::mem::take(&mut self.spans_changed) || self.parted.is_none() {
+            let (mut held, mut rest) = (Vec::with_capacity(self.spans.len()), Vec::new());
+            for (&key, span) in &self.spans {
+                if span.shadow.only_held() {
+                    held.push(span.shadow.clone());
+                } else {
+                    rest.push(key);
+                }
+            }
+            HELD_SETS[1].fetch_add(1, Ordering::Relaxed);
+            let held = std::sync::Arc::new(crate::host::HeldSet::new(held));
+            self.parted = Some(Parted { held, rest });
+        }
+        HELD_SETS[0].fetch_add(1, Ordering::Relaxed);
+        let parted = self.parted.as_ref().expect("made above");
+        (Some(parted.held.clone()), parted.rest.iter().filter_map(|k| of(self.spans.get(k)?)).collect())
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -2466,6 +2519,7 @@ impl Picks {
                 span.narrowed(*from, *to);
                 if span.from.is_empty() {
                     self.spans.remove(&key);
+                    self.spans_changed = true;
                 }
                 self.views -= 1;
             }
@@ -2485,12 +2539,16 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
-                low: u64::MAX,
-                high: 0,
+            let changed = &mut self.spans_changed;
+            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                *changed = true;
+                Span {
+                    shadow: shadow.clone(),
+                    from: Default::default(),
+                    to: Default::default(),
+                    low: u64::MAX,
+                    high: 0,
+                }
             });
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
@@ -4909,15 +4967,15 @@ impl State {
         let looked = look_slots(heap, host, picks, None);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| {
-                let (from, to) = span.bounds()?;
-                Some((span.shadow.clone(), from, to))
-            })
-            .collect();
+        let copies = picks.spans.len();
+        let (held, spans) = picks.asked(!cfg!(feature = "diagnostics") && HELD_SET.on());
         drop(kept);
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(held) = &held {
+            list.hold_set(held);
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ = held;
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -4958,7 +5016,7 @@ impl State {
             list.refresh_batch(batch);
         }
         HEAP_PASS_VIEWS[0].fetch_add(looked as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(copies as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -4969,7 +5027,7 @@ impl State {
             tracing::debug!(
                 slots = looked,
                 views,
-                copies = spans.len(),
+                copies,
                 mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
