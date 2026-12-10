@@ -1,3 +1,10 @@
+# larp-p30
+Build is being tested and progressed off RTX 5090, Ryzen 9 9950x3D, 128gb DDR5 ram, underclocked at 4400hz
+
+**Start with [docs/p30/HANDOFF.md](docs/p30/HANDOFF.md).** The rest of this page is larp's own.
+
+---
+
 # LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
