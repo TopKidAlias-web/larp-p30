@@ -4145,6 +4145,10 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.given.lost();
+        // A list of the compute type takes none of the fixed-function state.
+        if list.kind() == crate::allocators::COMPUTE {
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {

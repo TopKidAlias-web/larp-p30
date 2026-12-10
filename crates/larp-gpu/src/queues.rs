@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -79,7 +81,29 @@ pub(crate) const COMPUTE: usize = 1;
 /// that type, and no move to or from a state of the graphics stages
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if true_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// `LARP_COMPUTE_QUEUE=1` (off): host queue [`COMPUTE`] and the host lists of
+/// the title's compute lists are of the compute type, so that an NVIDIA card,
+/// which runs one direct queue at a time, can run them beside the graphics
+/// queue's. Only with `LARP_SUBRENDER_WORKERS=5` does the title send them.
+pub(crate) fn true_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_COMPUTE_QUEUE") && !one();
+        if on {
+            tracing::info!("host queues: the title's compute lists on a true compute queue (LARP_COMPUTE_QUEUE)");
+        }
+        on
+    })
+}
+
+/// The kind (`crate::allocators`) of the host list of a title list of `kind`.
+pub(crate) fn list_kind(kind: u32) -> usize {
+    if kind == 2 && true_compute() { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.

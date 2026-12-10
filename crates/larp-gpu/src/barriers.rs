@@ -1201,6 +1201,19 @@ pub(crate) fn coalesce_globals(globals: &mut Vec<Global>) {
     *globals = unique;
 }
 
+/// The distinct barriers recorded into compute lists (`LARP_COMPUTE_QUEUE`), for the report of one that does not close.
+pub(crate) static COMPUTE_SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) fn compute_seen(list: &HostList, what: impl FnOnce() -> String) {
+    if list.kind() == crate::allocators::COMPUTE {
+        let mut seen = COMPUTE_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < 300 {
+            seen.insert(what());
+        }
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1254,6 +1267,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             count_call(list, read);
+            compute_seen(list, || {
+                let g: std::collections::BTreeSet<_> = read.kept.iter().map(|g| (g.sync, g.access)).collect();
+                let t: std::collections::BTreeSet<_> = read.textures.iter().map(|t| (t.sync, t.access, t.layout, t.flags)).collect();
+                format!("g{g:x?} t{t:x?}")
+            });
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1307,6 +1325,7 @@ fn orders_nothing(sync: [u32; 2], access: [u32; 2]) -> bool {
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+    compute_seen(list, || format!("transition {before:#x}>{after:#x}"));
     let record = TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
         access: [ACCESS_COMMON, ACCESS_COMMON],
@@ -1323,6 +1342,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    compute_seen(list, || "sync".to_owned());
     crate::cardcount::add(crate::cardcount::C::OwnSync, 1);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]

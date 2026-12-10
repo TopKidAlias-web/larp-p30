@@ -2457,13 +2457,6 @@ impl Shadow {
         self.uploaded.is_some()
     }
 
-    /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
-    /// object this is the copy of.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn object(&self) -> Option<&Arc<crate::bufobj::Object>> {
-        self.uploaded.as_ref()
-    }
-
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
