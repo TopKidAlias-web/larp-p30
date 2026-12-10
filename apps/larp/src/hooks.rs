@@ -1319,8 +1319,8 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client, or with `LARP_PHASE_ORDER` or
-/// `LARP_PHASE_LOG` ([`crate::phases`]): detours the title's call of a
+/// In a build that is a profiler's client, or with `LARP_PHASE_LOG`
+/// ([`crate::phases`]): detours the title's call of a
 /// render phase in the image at `base`, if it is a build we have it for,
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are, and each phase's time is known. Call before the title runs.

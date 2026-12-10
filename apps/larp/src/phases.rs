@@ -1,72 +1,36 @@
-//! The title's render phases on its recording threads: how long each takes
-//! (`LARP_PHASE_LOG`), and the two longest of a frame taken first
-//! (`LARP_PHASE_ORDER`, may turn while the title runs).
+//! `LARP_PHASE_LOG`: how long the title's render phases take on its
+//! recording threads, and how evenly they are spread over them. It only
+//! measures.
 //!
 //! The title's render thread hands a run of phases to its recording threads
 //! (five, or what `LARP_SUBRENDER_WORKERS` asks) through one first-in
-//! first-out queue, waits for the jobs in the run's order and sends each
-//! one's list in that order (`larp_game::hooks::PhaseQueue`). A long phase
-//! that stands far back in the list is begun last, and the render thread and
-//! the card then wait for the one thread that records it. With the switch, a
-//! recording thread about to take a job first has the longest queued one
-//! moved to the front, twice a frame at most: which thread records a phase,
-//! and when, is the only thing that changes. The lists are sent in the
-//! title's order as before, and any two phases of a run already record side
-//! by side.
+//! first-out queue (title+0x9C3_BA30, under a lock), waits for the jobs in
+//! the run's order and sends each one's list in that order. A long phase far
+//! back in the list is begun last, and all wait for the one thread on it.
 //!
-//! What it relies on is that jobs of one run do not depend on each other's
-//! being begun: the title gives that up itself by running them on several
-//! threads, but a dependency a first-in first-out start happened to satisfy
-//! would be new. Found and measured in port-gellhorn (commit c4dd2f2,
-//! `LARP_PHASE_ORDER`, the same title; median 40.9 -> 36.9 ms a frame with
-//! eight threads on another host, every long phase first or four a frame
-//! gave less: the short phases at the list's head then reach the sender
-//! late). The queue's layout was checked against the image here.
-//!
-//! Flip class: clean. It is decided anew at each take; nothing is kept but
-//! the phases' mean times.
+//! Taking the longest first (port-gellhorn c4dd2f2) was built here and taken
+//! out: the order jobs are begun in is something the title relies on. Each
+//! job counts the unfinished jobs ahead of it (job + 0x24, taken down for
+//! the jobs behind as one ends, title+0x4DE_B5A0), and while that is four or
+//! fewer it has a share of the recording memory's pages reserved
+//! (title+0x55C_C030, +0x4DE_B640); above that it has none. With five threads
+//! taking jobs first-in first-out no running job is ever past four. One
+//! moved ahead of its turn records with no reservation.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicU32, AtomicUsize};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use larp_core::live::Live;
-
-static ORDER: Live = Live::new("LARP_PHASE_ORDER");
-
 /// The number of the phase that begins a frame's draws.
 const FRAME_BEGINS: u32 = 62;
-/// Jobs moved to the front in one frame, at most.
-const MOVES: u32 = 2;
-/// A phase that takes this long (microseconds, the mean of its last calls)
-/// is worth a move. `LARP_PHASE_HEAVY_US` says another number.
-const HEAVY_US: u32 = 1500;
-const RING: i64 = 128;
-
-fn logged() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_PHASE_LOG"))
-}
 
 /// Whether the title's calls of its phases are to be hooked for this.
 pub fn asked() -> bool {
-    ORDER.asked() || logged()
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_PHASE_LOG"))
 }
-
-fn heavy() -> u32 {
-    static US: OnceLock<u32> = OnceLock::new();
-    *US.get_or_init(|| std::env::var("LARP_PHASE_HEAVY_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(HEAVY_US))
-}
-
-/// Per phase number, the microseconds a call of it takes: a mean that
-/// follows its last eight calls or so. 0: not seen yet.
-static COST: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
-/// Jobs moved since the frame began.
-static MOVED: AtomicU32 = AtomicU32::new(0);
-/// Jobs moved since the last line.
-static MOVES_MADE: AtomicU32 = AtomicU32::new(0);
 
 /// A phase is about to be recorded on this thread.
 pub fn begin(id: u32) -> Option<Instant> {
@@ -74,10 +38,7 @@ pub fn begin(id: u32) -> Option<Instant> {
         return None;
     }
     if id == FRAME_BEGINS {
-        MOVED.store(0, Relaxed);
-        if logged() {
-            frame_began();
-        }
+        frame_began();
     }
     Some(Instant::now())
 }
@@ -86,18 +47,11 @@ pub fn begin(id: u32) -> Option<Instant> {
 pub fn end(id: u32, begun: Option<Instant>) {
     let Some(begun) = begun else { return };
     let ended = Instant::now();
-    if let Some(cost) = COST.get(id as usize) {
-        let us = (ended - begun).as_micros().min(1_000_000) as u32;
-        let was = cost.load(Relaxed);
-        cost.store(if was == 0 { us.max(1) } else { ((was * 7 + us) / 8).max(1) }, Relaxed);
-    }
-    if logged() {
-        static CLOCK: OnceLock<Instant> = OnceLock::new();
-        let clock = *CLOCK.get_or_init(|| begun);
-        let us = |at: Instant| at.saturating_duration_since(clock).as_secs_f64() * 1e6;
-        let call = Call { id, thread: WORKER.get(), begun: us(begun), ended: us(ended) };
-        FRAME.lock().unwrap_or_else(|e| e.into_inner()).calls.push(call);
-    }
+    static CLOCK: OnceLock<Instant> = OnceLock::new();
+    let clock = *CLOCK.get_or_init(|| begun);
+    let us = |at: Instant| at.saturating_duration_since(clock).as_secs_f64() * 1e6;
+    let call = Call { id, thread: WORKER.get(), begun: us(begun), ended: us(ended) };
+    FRAME.lock().unwrap_or_else(|e| e.into_inner()).calls.push(call);
 }
 
 thread_local! {
@@ -106,108 +60,45 @@ thread_local! {
     static WORKER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-// ---- the order ----
+// ---- which threads record ----
 
-/// The function the hooked call named (the lock's take), and the queue's
-/// ring, index last taken and count.
+/// The function the hooked call named (the lock's take).
 static TAKE_LOCK: AtomicUsize = AtomicUsize::new(0);
-static QUEUE: OnceLock<(usize, usize, usize)> = OnceLock::new();
 
-/// Hooks the recording threads' take of a job, if the order or the log is
-/// asked for. Before the title runs, once its calls of phases are hooked.
+/// Hooks the recording threads' take of a job, which tells them apart from
+/// the render thread. Before the title runs, once its calls of phases are
+/// hooked.
 pub fn place(phases: larp_game::hooks::RenderPhases, base: usize) {
-    if logged() {
-        tracing::info!("render phases: their times are logged every 300 frames (LARP_PHASE_LOG)");
-    }
     if !asked() {
         return;
     }
-    let q = phases.queue;
-    let site = base + q.take_lock.rva;
-    let b = q.take_lock.bytes;
+    tracing::info!("render phases: their times are logged every 300 frames (LARP_PHASE_LOG)");
+    let take = phases.take_lock;
+    let site = base + take.rva;
+    let b = take.bytes;
     let rel = i32::from_le_bytes([b[1], b[2], b[3], b[4]]);
     TAKE_LOCK.store((site + 5).wrapping_add_signed(rel as isize), Release);
-    let _ = QUEUE.set((base + q.ring, base + q.read, base + q.count));
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; the call's bytes are compared before they change, and no
     // title code runs yet.
-    match unsafe { larp_loader::call_site(site, &b, take_locked as *const () as usize) } {
-        Ok(()) if !ORDER.asked() => {}
-        Ok(()) => tracing::info!(
-            heavy_us = heavy(),
-            "render phases: LARP_PHASE_ORDER: the recording threads may take the {MOVES} longest queued phases of a frame first"
-        ),
-        Err(e) => tracing::warn!(
-            "hook: the phase queue's take at title+{:#x} not placed: {e}; phases are taken in the title's order",
-            q.take_lock.rva
-        ),
+    if let Err(e) = unsafe { larp_loader::call_site(site, &b, take_locked as *const () as usize) } {
+        tracing::warn!(
+            "hook: the phase queue's take at title+{:#x} not placed: {e}; every phase is counted as the render thread's",
+            take.rva
+        );
     }
 }
 
 /// In place of the lock's take before a recording thread takes its next
-/// job: the lock, then [`longest_first`].
+/// job: the same, with the thread noted.
 extern "system" fn take_locked(lock: usize) -> u64 {
     // SAFETY: the function the call named, as [`place`] read it.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(TAKE_LOCK.load(Acquire)) };
-    let result = original(lock);
     if WORKER.get() == 0 {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         WORKER.set(NEXT.fetch_add(1, Relaxed));
     }
-    if ORDER.on()
-        && MOVED.load(Relaxed) < MOVES
-        && let Some(&(ring, read, count)) = QUEUE.get()
-    {
-        // SAFETY: the title's queue, under its lock, just taken; a job
-        // queued has its phase's record at +0, whose number is at +0x1C.
-        let moved = unsafe {
-            longest_first(ring as *mut usize, (read as *const i32).read(), (count as *const i32).read(), heavy(), |job| {
-                let record = (job as *const usize).read();
-                if record == 0 { 0 } else { ((record + 0x1C) as *const u32).read_unaligned() }
-            })
-        };
-        if moved {
-            MOVED.fetch_add(1, Relaxed);
-            MOVES_MADE.fetch_add(1, Relaxed);
-        }
-    }
-    result
-}
-
-/// Of the `count` jobs queued after index `read` of the ring, up to the
-/// first null one (a run's end), the one whose phase takes longest goes to
-/// the front if it takes `least` microseconds or more; the others keep
-/// their order. Whether one moved.
-///
-/// # Safety
-/// `ring` is the queue's ring of [`RING`] job pointers, held under its
-/// lock; `phase` may be called with any job queued in it that is not null.
-unsafe fn longest_first(ring: *mut usize, read: i32, count: i32, least: u32, phase: impl Fn(usize) -> u32) -> bool {
-    let slot = |j: i64| (i64::from(read) + 1 + j).rem_euclid(RING) as usize;
-    let (mut best, mut most) = (0, 0);
-    for j in 0..i64::from(count).clamp(0, RING) {
-        // SAFETY: by contract.
-        let job = unsafe { ring.add(slot(j)).read() };
-        if job == 0 {
-            break;
-        }
-        let cost = COST.get(phase(job) as usize).map_or(0, |c| c.load(Relaxed));
-        if cost > most {
-            (best, most) = (j, cost);
-        }
-    }
-    if best == 0 || most < least {
-        return false;
-    }
-    // SAFETY: by contract.
-    unsafe {
-        let long = ring.add(slot(best)).read();
-        for j in (0..best).rev() {
-            ring.add(slot(j + 1)).write(ring.add(slot(j)).read());
-        }
-        ring.add(slot(0)).write(long);
-    }
-    true
+    original(lock)
 }
 
 // ---- the log ----
@@ -292,7 +183,7 @@ impl Sums {
         self.threads = self.threads.max(threads.len());
     }
 
-    fn line(&self, moves: u32, name: impl Fn(u32) -> String) -> String {
+    fn line(&self, name: impl Fn(u32) -> String) -> String {
         let frames = f64::from(self.frames.max(1));
         let ms = |us: f64| us / 1000.0 / frames;
         let mut of: Vec<_> = self.of.iter().collect();
@@ -314,7 +205,7 @@ impl Sums {
         format!(
             "render phases per frame over {} frames: {:.2} ms from the first's begin to the last's end; the recording threads \
              ({}) record {:.2} ms of phases in {:.2} ms, of it {:.2} with one or two at it; evenly spread it would be {:.2}; \
-             the render thread itself {:.2}; moved to the front {:.1} (LARP_PHASE_ORDER {}); the longest: {}",
+             the render thread itself {:.2}; the longest: {}",
             self.frames,
             ms(self.span),
             self.threads,
@@ -323,8 +214,6 @@ impl Sums {
             ms(self.few),
             ms(self.even),
             ms(self.alone),
-            f64::from(moves) / frames,
-            if ORDER.on() { "on" } else { "off" },
             of.join("; ")
         )
     }
@@ -351,57 +240,13 @@ fn frame_began() {
         (sums.frames >= 300).then(|| std::mem::take(sums))
     };
     if let Some(sums) = done {
-        tracing::info!("{}", sums.line(MOVES_MADE.swap(0, Relaxed), crate::hooks::phase_name));
+        tracing::info!("{}", sums.line(crate::hooks::phase_name));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{COST, Call, Sums, longest_first};
-    use std::sync::atomic::Ordering::Relaxed;
-
-    /// Jobs are their phase's number here.
-    fn order(ring: &mut [usize; 128], read: i32, count: i32) -> bool {
-        // SAFETY: a ring of 128; a job is looked at only by the closure.
-        unsafe { longest_first(ring.as_mut_ptr(), read, count, 1000, |job| job as u32) }
-    }
-
-    #[test]
-    fn the_longest_job_of_the_run_goes_first_and_the_others_keep_their_order() {
-        for (id, us) in [(200, 100), (201, 2000), (202, 50), (203, 5000), (204, 90_000), (210, 999)] {
-            COST[id].store(us, Relaxed);
-        }
-        let mut ring = [0usize; 128];
-        // Taken up to 125: the queue goes round the ring's end. 204 is
-        // behind a null: of another run.
-        for (j, job) in [200, 201, 202, 203, 0, 204].into_iter().enumerate() {
-            ring[(126 + j) % 128] = job;
-        }
-        assert!(order(&mut ring, 125, 6));
-        assert_eq!([ring[126], ring[127], ring[0], ring[1], ring[2], ring[3]], [203, 200, 201, 202, 0, 204]);
-        // It is first already: nothing moves.
-        let before = ring;
-        assert!(!order(&mut ring, 125, 6));
-        // Taken: the next longest.
-        assert!(order(&mut ring, 126, 5));
-        assert_eq!([ring[127], ring[0], ring[1], ring[2]], [201, 200, 202, 0]);
-        // Not queued yet, or none long enough: nothing moves.
-        let mut ring = before;
-        assert!(!order(&mut ring, 126, 0));
-        ring[0] = 210;
-        ring[1] = 202;
-        assert!(!order(&mut ring, 127, 2));
-    }
-
-    #[test]
-    fn the_queue_may_begin_anew_at_index_zero() {
-        COST[220].store(4000, Relaxed);
-        COST[221].store(10, Relaxed);
-        let mut ring = [0usize; 128];
-        (ring[0], ring[1]) = (221, 220);
-        assert!(order(&mut ring, 127, 2));
-        assert_eq!([ring[0], ring[1], ring[127]], [220, 221, 0]);
-    }
+    use super::{Call, Sums};
 
     #[test]
     fn a_frame_is_summed_by_how_many_record() {
@@ -415,6 +260,6 @@ mod tests {
         assert_eq!(sums.even, 90.0, "the longest phase bounds it");
         sums.add(&[]);
         assert_eq!(sums.frames, 1);
-        assert!(sums.line(0, |id| id.to_string()).contains("1 0.09 ms (1.0 calls"));
+        assert!(sums.line(|id| id.to_string()).contains("1 0.09 ms (1.0 calls"));
     }
 }

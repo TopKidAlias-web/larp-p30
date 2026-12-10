@@ -730,7 +730,7 @@ fn more(console: u64, plain: u64) -> Option<More> {
 /// The processors of a thread whose own are `plain`, as `more`'s switch now
 /// stands.
 fn mask_of(plain: u64, more: Option<More>) -> u64 {
-    plain | more.filter(|more| more.switch.on()).map_or(0, |more| more.mask)
+    plain | more.filter(|more| more.switch.on() || SPREAD.on()).map_or(0, |more| more.mask)
 }
 
 /// `LARP_CORES_RECORDING_WIDE` (off unless set), under `LARP_CORES=title`:
@@ -746,13 +746,26 @@ fn mask_of(plain: u64, more: Option<More>) -> u64 {
 /// placement only: no mask loses a processor. Turns as [`SPARE`] does.
 static WIDE: larp_core::live::Live = larp_core::live::Live::new("LARP_CORES_RECORDING_WIDE");
 
+/// `LARP_CORES_SPREAD` (off unless set): [`SPARE`] and [`WIDE`] as one
+/// switch. On the 9950X3D the job threads may run on 12-31 and the recording
+/// and feeding threads on 0-15.
+///
+/// The switch events of six windows of L35 and L40 placed anew by a model
+/// (each run where it began, on an idle core of its mask if one was idle):
+/// the job threads' time on a core another thread shares goes from 17-20% to
+/// 11-13% in the windows with little else running, the recording threads'
+/// from 60-64% to 36-46%. Either half alone helps its own threads only, and
+/// [`WIDE`] alone costs the job threads (to 24-27%): the threads no one
+/// places move over to them.
+static SPREAD: larp_core::live::Live = larp_core::live::Live::new("LARP_CORES_SPREAD");
+
 /// The processors [`WIDE`] gives: those under the larger cache, where the
 /// recording threads' cores are there; `None` unless the switch is on or
 /// may turn on.
 fn recording_cores() -> Option<u64> {
     static CORES: OnceLock<Option<u64>> = OnceLock::new();
     *CORES.get_or_init(|| {
-        if !WIDE.asked() || !recording_cache() {
+        if !(WIDE.asked() || SPREAD.asked()) || !recording_cache() {
             return None;
         }
         let better = better()?;
@@ -803,7 +816,7 @@ static SPARE: larp_core::live::Live = larp_core::live::Live::new("LARP_CORES_SPA
 /// so a placement of the title's that meets a turn ends on the side the
 /// switch has.
 mod turns {
-    use super::{GroupAffinity, More, SPARE, WIDE, host, mask_of};
+    use super::{GroupAffinity, More, SPARE, SPREAD, WIDE, host, mask_of};
     use std::ffi::c_void;
     use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 
@@ -824,7 +837,7 @@ mod turns {
         static NAMED: OnceLock<bool> = OnceLock::new();
         *NAMED.get_or_init(|| {
             let said = std::env::var("LARP_AB").unwrap_or_default();
-            said.split(',').any(|n| matches!(n.trim(), "LARP_CORES_SPARE" | "LARP_CORES_RECORDING_WIDE"))
+            said.split(',').any(|n| matches!(n.trim(), "LARP_CORES_SPARE" | "LARP_CORES_RECORDING_WIDE" | "LARP_CORES_SPREAD"))
         })
     }
 
@@ -882,7 +895,7 @@ mod turns {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-                let now = (SPARE.on(), WIDE.on());
+                let now = (SPARE.on(), WIDE.on(), SPREAD.on());
                 if was == Some(now) {
                     continue;
                 }
@@ -896,6 +909,7 @@ mod turns {
                 tracing::info!(
                     spare = now.0,
                     recording_wide = now.1,
+                    spread = now.2,
                     threads = kept.len(),
                     done,
                     "thread placement: a switch turned: the title's threads placed again"
@@ -914,7 +928,7 @@ mod turns {
 fn spare_cores() -> Option<u64> {
     static CORES: OnceLock<Option<u64>> = OnceLock::new();
     *CORES.get_or_init(|| {
-        if !SPARE.asked() {
+        if !(SPARE.asked() || SPREAD.asked()) {
             return None;
         }
         let spare = ungiven_cores();
