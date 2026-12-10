@@ -2042,6 +2042,159 @@ pub(crate) fn heap_pass_ahead_on() -> bool {
     })
 }
 
+/// `LARP_HEAP_PASS_SPLIT` (off): a pass with many slots to look at has
+/// [`WORKERS`] threads look at them with it. What a slot's look does is what
+/// recording threads do at any time (`HostHeap::mirror`, under the slot's
+/// lock), and no slot is named twice; the pass waits for all of them, so what
+/// follows it finds what it found before.
+mod split {
+    use super::Picked;
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    pub(super) static SPLIT: larp_core::live::Live = larp_core::live::Live::new("LARP_HEAP_PASS_SPLIT");
+    /// Fewer slots are looked at by the pass alone (some 2.5 us each).
+    pub(super) const LEAST: usize = 128;
+    const WORKERS: usize = 3;
+    /// Slots taken at a time.
+    const PART: usize = 8;
+
+    struct Job {
+        heap: usize,
+        host: usize,
+        slots: Vec<u32>,
+        out: Vec<UnsafeCell<Option<Picked>>>,
+        next: AtomicUsize,
+        done: AtomicUsize,
+        failed: AtomicBool,
+    }
+    // SAFETY: `out`'s places are each written by the one thread that took the
+    // place's part from `next`, and read once `done` counts them all.
+    unsafe impl Sync for Job {}
+    // SAFETY: as above; `Picked` is `Send`.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        fn work(&self) {
+            loop {
+                let from = self.next.fetch_add(PART, Ordering::Relaxed);
+                if from >= self.slots.len() {
+                    return;
+                }
+                let to = (from + PART).min(self.slots.len());
+                /// Counts the part done, also as a panic unwinds.
+                struct Done<'a>(&'a Job, usize);
+                impl Drop for Done<'_> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.0.failed.store(true, Ordering::Relaxed);
+                        }
+                        self.0.done.fetch_add(self.1, Ordering::Release);
+                    }
+                }
+                let _done = Done(self, to - from);
+                // SAFETY: the pass that made the job holds both until every
+                // part taken is counted done.
+                let (heap, host) = unsafe {
+                    (&*(self.heap as *const crate::descriptor::Heap), &*(self.host as *const crate::descriptor::host::HostHeap))
+                };
+                for n in from..to {
+                    let index = self.slots[n];
+                    let handle = heap.handle(index);
+                    let view = handle.and_then(|handle| host.mirror(index, handle, true));
+                    let now = match (&view, handle) {
+                        (Some(view), Some(handle)) => {
+                            crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| Picked {
+                                copy: found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len)),
+                                watch,
+                                entry: crate::descriptor::entry_at(handle),
+                            })
+                        }
+                        _ => None,
+                    };
+                    // SAFETY: this thread took the part `n` is of.
+                    unsafe { *self.out[n].get() = now };
+                }
+            }
+        }
+    }
+
+    type Board = (Mutex<(u64, Option<Arc<Job>>)>, Condvar);
+    fn board() -> &'static Board {
+        static BOARD: OnceLock<Board> = OnceLock::new();
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        let board = BOARD.get_or_init(Default::default);
+        STARTED.call_once(|| {
+            for _ in 0..WORKERS {
+                let spawned = std::thread::Builder::new().name("larp-heap-split".into()).spawn(move || {
+                    let mut seen = 0;
+                    loop {
+                        let job = {
+                            let mut at = board.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while at.0 == seen {
+                                at = board.1.wait(at).unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen = at.0;
+                            at.1.clone()
+                        };
+                        if let Some(job) = job {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.work()));
+                        }
+                    }
+                });
+                if let Err(e) = spawned {
+                    tracing::warn!(%e, "heap pass: a split worker did not start");
+                }
+            }
+        });
+        board
+    }
+
+    /// What the pass's look finds at each of `slots`, in their order. Only
+    /// under `HEAP_PICKS`' lock (one job at a time).
+    pub(super) fn look(
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        slots: &[u32],
+    ) -> Vec<Option<Picked>> {
+        let job = Arc::new(Job {
+            heap: std::ptr::from_ref(heap) as usize,
+            host: std::ptr::from_ref(host) as usize,
+            slots: slots.to_vec(),
+            out: (0..slots.len()).map(|_| UnsafeCell::new(None)).collect(),
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+        });
+        let board = board();
+        {
+            let mut at = board.0.lock().unwrap_or_else(|e| e.into_inner());
+            at.0 += 1;
+            at.1 = Some(job.clone());
+        }
+        board.1.notify_all();
+        // Waits for every part, whatever comes of its own.
+        let mine = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.work()));
+        let mut spins = 0u32;
+        while job.done.load(Ordering::Acquire) < slots.len() {
+            spins += 1;
+            if spins % 256 == 0 || mine.is_err() {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+        board.0.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
+        if let Err(panic) = mine {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(!job.failed.load(Ordering::Relaxed), "heap pass: a split worker panicked");
+        // SAFETY: every part is done: no thread writes a place again.
+        job.out.iter().map(|o| unsafe { (*o.get()).take() }).collect()
+    }
+}
+
 /// The look ahead of the heap pass (`LARP_HEAP_PASS_AHEAD`).
 mod ahead {
     use super::{HEAP_PASS_FRAME, HEAP_PICKS, Picks};
@@ -2451,6 +2604,25 @@ fn look_slots(
     let same_skip = !cfg!(feature = "diagnostics") && heap_pass_same();
     let mut unchanged = 0u64;
     let mut left_at = None;
+    // `LARP_HEAP_PASS_SPLIT`: the pass's slots made and their copies found
+    // on several threads, then put in `picks` here, in the same order.
+    let split = same_skip && yield_to.is_none() && kinds.is_none() && slots.len() >= split::LEAST && split::SPLIT.on();
+    if split {
+        for (&index, now) in slots.iter().zip(split::look(heap, host, &slots)) {
+            if let (Some(now), Some(was)) = (&now, picks.slots.get(&index))
+                && was.same(now)
+            {
+                unchanged += 1;
+                continue;
+            }
+            let _ = picks.take(index);
+            if let Some(now) = now {
+                picks.put(index, now);
+            }
+        }
+        HEAP_PASS_SAME.fetch_add(unchanged, Ordering::Relaxed);
+        return slots.len();
+    }
     for (n, &index) in slots.iter().enumerate() {
         if should_yield(yield_to, n) {
             left_at = Some(n);
