@@ -975,6 +975,11 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    crate::cardcount::add(
+        if wait == Wait::ClampAfter { crate::cardcount::C::OwnClamp } else { crate::cardcount::C::OwnCopy },
+        1,
+    );
+    list.acted();
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -1206,6 +1211,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            count_call(list, read);
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1219,6 +1225,37 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+/// A call that reaches the host, counted (`crate::cardcount`).
+fn count_call(list: &HostList, read: &Read) {
+    use crate::cardcount::{C, add};
+    add(C::Calls, 1);
+    if !list.acted_since() {
+        add(C::CallsBackToBack, 1);
+    }
+    add(C::Globals, read.kept.len() as u64);
+    add(C::Textures, read.textures.len() as u64);
+    add(C::Widened, u64::from(read.any_access));
+    let full = read.kept.iter().filter(|g| g.sync == [SYNC_ALL; 2] && g.access == [ACCESS_COMMON; 2]).count();
+    add(C::Full, full as u64);
+    let idle = read.kept.iter().filter(|g| orders_nothing(g.sync, g.access)).count()
+        + read.textures.iter().filter(|t| t.layout[0] == t.layout[1] && orders_nothing(t.sync, t.access)).count();
+    add(C::ReadEntries, idle as u64);
+    if idle == read.kept.len() + read.textures.len() {
+        add(C::ReadCalls, 1);
+    }
+}
+
+/// Whether a barrier of these syncs and accesses, with no change of layout,
+/// orders nothing not ordered already: one stage's one way of reading,
+/// before itself. (Not of several: a write made visible to the first stage
+/// alone reaches the second through the barrier between them.)
+fn orders_nothing(sync: [u32; 2], access: [u32; 2]) -> bool {
+    const STAGES: u32 = 0x4 | 0x8 | 0x10 | SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT;
+    const READS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT;
+    let one = |v: u32, of: u32| v.is_power_of_two() && v & of != 0;
+    sync[0] == sync[1] && access[0] == access[1] && one(sync[0], STAGES) && one(access[0], READS)
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1244,6 +1281,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    crate::cardcount::add(crate::cardcount::C::OwnSync, 1);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);

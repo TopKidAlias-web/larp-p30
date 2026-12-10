@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
+use crate::cardcount::C;
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -504,6 +505,92 @@ pub(crate) struct State {
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     /// Cached `(list_id, HEAP_STRUCTURES_GEN)` for `rt::heap_structures_cached`.
     rt_heap_ok: (u64, u64),
+    /// The vertex and index buffer views the host list has ([`LEAN`]).
+    given: Given,
+    tally: crate::cardcount::Tally,
+}
+
+/// `LARP_DRAW_LEAN`: vertex and index buffers the host list has already are
+/// not set on it again. Clean to flip: what the list has is kept either way.
+static LEAN: larp_core::live::Live = larp_core::live::Live::new("LARP_DRAW_LEAN");
+
+/// The vertex buffer views (and how many slots of them) and the index buffer
+/// view a host list was last given, by its number ([`HostList::id`]). A list
+/// keeps both until it is reset (another number) or something else sets
+/// them: rectangles expanded on the CPU, and what [`State::set_again`]
+/// stands behind.
+#[derive(Default)]
+struct Given {
+    vertex: Option<(u64, usize)>,
+    views: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    index: Option<(u64, D3D12_INDEX_BUFFER_VIEW)>,
+}
+
+impl Given {
+    /// Whether list `id` has `views` from slot 0 on; it is noted to have.
+    /// (Slots past these are not the pipeline's to read.)
+    fn vertex_same(&mut self, id: u64, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
+        let same = self.vertex.is_some_and(|(list, count)| list == id && views.len() <= count)
+            && self.views[..views.len()] == *views;
+        if !same {
+            let more = match self.vertex {
+                Some((list, count)) if list == id => count.max(views.len()),
+                _ => views.len(),
+            };
+            self.views[..views.len()].copy_from_slice(views);
+            self.vertex = Some((id, more));
+        }
+        same
+    }
+
+    /// Whether list `id` has the index buffer `view`; it is noted to have.
+    fn index_same(&mut self, id: u64, view: D3D12_INDEX_BUFFER_VIEW) -> bool {
+        self.index.replace((id, view)) == Some((id, view))
+    }
+
+    fn lost(&mut self) {
+        (self.vertex, self.index) = (None, None);
+    }
+}
+
+#[cfg(test)]
+mod given_tests {
+    use super::*;
+
+    fn view(at: u64) -> D3D12_VERTEX_BUFFER_VIEW {
+        D3D12_VERTEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: 64, StrideInBytes: 12 }
+    }
+
+    #[test]
+    fn only_what_the_same_list_has_is_the_same() {
+        let mut g = Given::default();
+        assert!(!g.vertex_same(1, &[view(1), view(2)]));
+        assert!(g.vertex_same(1, &[view(1), view(2)]));
+        // Fewer slots: the list has them. More, or another list: not.
+        assert!(g.vertex_same(1, &[view(1)]));
+        assert!(!g.vertex_same(1, &[view(1), view(2), view(0)]));
+        assert!(!g.vertex_same(2, &[view(1), view(2)]));
+        // Only two slots are known of list 2, whatever list 1 had.
+        assert!(!g.vertex_same(2, &[view(1), view(2), view(0)]));
+        // A slot set leaves those past it as they are on the list.
+        assert!(!g.vertex_same(2, &[view(9)]));
+        assert!(g.vertex_same(2, &[view(9), view(2), view(0)]));
+        g.lost();
+        assert!(!g.vertex_same(2, &[view(9)]));
+    }
+
+    #[test]
+    fn an_index_buffer_is_the_same_by_every_field() {
+        let mut g = Given::default();
+        let mut v = D3D12_INDEX_BUFFER_VIEW { BufferLocation: 4, SizeInBytes: 8, Format: DXGI_FORMAT(57) };
+        assert!(!g.index_same(1, v));
+        assert!(g.index_same(1, v));
+        v.Format = DXGI_FORMAT(42);
+        assert!(!g.index_same(1, v));
+        assert!(!g.index_same(2, v));
+        g.lost();
+        assert!(!g.index_same(2, v));
+    }
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -3385,7 +3472,11 @@ impl State {
             input_index,
             input_copies,
             rt_heap_ok,
+            given,
+            tally,
         } = self;
+        given.lost();
+        tally.give();
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -3501,6 +3592,7 @@ impl State {
         }
         self.topology = topology;
         self.topology_set = true;
+        self.tally.set();
         true
     }
 
@@ -3511,6 +3603,7 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        self.tally.set();
         self.pipeline = pipeline as usize;
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
@@ -3529,6 +3622,7 @@ impl State {
     /// next pipeline set. (The order of the four is inferred from the
     /// hardware's layout of these masks, not read in code.)
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
+        self.tally.set();
         self.quad_mask = Some(mask);
         self.quad_classed = None;
         #[cfg(feature = "diagnostics")]
@@ -3638,6 +3732,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.tally.set();
         self.heaps = [0; 2];
         self.heap_tables = Default::default();
         for &h in heaps {
@@ -3649,6 +3744,7 @@ impl State {
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
+        self.tally.set();
         if compute {
             &mut self.compute
         } else {
@@ -3702,6 +3798,7 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
+        self.tally.set();
         self.input_vertex = None;
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i) {
@@ -3711,6 +3808,7 @@ impl State {
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
+        self.tally.set();
         self.input_vertex = None;
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
             *slot = VertexView::default();
@@ -3718,14 +3816,20 @@ impl State {
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
+        self.tally.set();
         self.input_index = None;
         self.index = view.copied().unwrap_or_default();
     }
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        self.tally.set();
         if crate::host::host().is_none() {
             return;
+        }
+        self.tally.add(C::Targets);
+        if self.targets_set && self.target_handles == handles && self.depth_handle == depth {
+            self.tally.add(C::TargetsSame);
         }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
@@ -3830,6 +3934,7 @@ impl State {
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
+        self.tally.set();
         true
     }
 
@@ -3845,6 +3950,7 @@ impl State {
         }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
+        self.tally.set();
         true
     }
 
@@ -3861,6 +3967,7 @@ impl State {
             return false;
         }
         self.blend = factor.copied();
+        self.tally.set();
         true
     }
 
@@ -3875,6 +3982,7 @@ impl State {
             return false;
         }
         self.stencil = Some(reference);
+        self.tally.set();
         true
     }
 
@@ -3891,6 +3999,7 @@ impl State {
             return false;
         }
         self.depth_bounds = Some([min, max]);
+        self.tally.set();
         true
     }
 
@@ -3934,11 +4043,13 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.tally.set();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.given.lost();
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -4214,10 +4325,15 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+            if count > 0 {
+                self.tally.add(C::Vertex);
+                let same = self.given.vertex_same(list.id(), &views[..count]);
+                if same {
+                    self.tally.add(C::VertexSame);
+                }
+                if !(same && LEAN.on()) {
+                    // SAFETY: an open list; the views name live host buffers.
+                    unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
                 }
             }
             if whole {
@@ -4237,8 +4353,15 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            self.tally.add(C::Index);
+            let same = self.given.index_same(list.id(), view);
+            if same {
+                self.tally.add(C::IndexSame);
+            }
+            if !(same && LEAN.on()) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -4356,6 +4479,9 @@ impl State {
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
+        if self.host_roots[usize::from(compute)] != root {
+            self.tally.add(C::Signatures);
+        }
         self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
             unsafe {
@@ -4371,6 +4497,7 @@ impl State {
         if self.host_pipeline != p.pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
+            self.tally.add(C::Pipelines);
             self.host_pipeline = p.pso.as_raw() as usize;
             if crate::perf_flags::pipeline_name_once() {
                 // `LARP_PIPELINE_NAME_ONCE`: both held under one lock, and
@@ -5201,6 +5328,8 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        self.tally.add(C::Dispatches);
+        list.acted();
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -6014,6 +6143,8 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            self.tally.draw(false, u32::MAX, x, 0, 0, 0);
+            list.acted();
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7384,6 +7515,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.given.lost();
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -7419,6 +7551,8 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            self.tally.draw(false, count, instances, from, 0, first_instance);
+            list.acted();
             if placed.is_some() {
                 viewports(list, &self.viewports);
                 scissors(list, &self.scissors);
@@ -7953,6 +8087,8 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            self.tally.draw(true, indices, instances, first, base, first_instance);
+            list.acted();
             if placed.is_some() {
                 viewports(list, &self.viewports);
                 scissors(list, &self.scissors);
@@ -8132,6 +8268,9 @@ impl State {
             (clamped, at)
         };
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
+        self.tally.add(C::Indirect);
+        self.tally.set();
+        list.acted();
         let ran = match kind {
             DRAW | INDEXED => self.prepare_with(list, p, kind == INDEXED),
             MESH => self.prepare_with(list, p, false),
