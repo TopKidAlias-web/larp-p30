@@ -1100,6 +1100,7 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    mesh_report(every_frame);
     crate::framewaits::report(every_frame);
     crate::tablefill::report(every_frame);
     crate::descriptor::stage::ways::report(every_frame);
@@ -1115,6 +1116,41 @@ pub(crate) fn report() {
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
+
+/// Mesh dispatches of a pipeline by its name ([`pipeline`]) since the last
+/// report, with the sums on: how many, the groups in them, the most in one.
+static MESH: Mutex<Option<std::collections::HashMap<Cow<'static, str>, [u64; 3]>>> = Mutex::new(None);
+
+/// A mesh dispatch of `groups` by `p` was recorded ([`times`]).
+pub(crate) fn mesh(p: &crate::pipeline::host::HostPipeline, groups: u32) {
+    let mut all = MESH.lock().unwrap_or_else(|e| e.into_inner());
+    let [n, sum, most] = all.get_or_insert_with(Default::default).entry(pipeline(p)).or_default();
+    *n += 1;
+    *sum += u64::from(groups);
+    *most = (*most).max(u64::from(groups));
+}
+
+/// The mesh dispatches of the heaviest pipelines, for the report: what
+/// their time above is of.
+fn mesh_report(frames: f64) {
+    let all = MESH.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    if all.is_empty() {
+        return;
+    }
+    let mut all: Vec<_> = all.into_iter().collect();
+    all.sort_by_key(|(_, [_, groups, _])| std::cmp::Reverse(*groups));
+    let text: Vec<String> = all
+        .iter()
+        .take(24)
+        .map(|(name, [n, groups, most])| {
+            format!("{name} {:.0} in {:.1} (most {most})", *groups as f64 / frames, *n as f64 / frames)
+        })
+        .collect();
+    tracing::info!(
+        "mesh groups a frame by pipeline, recorded (LARP_CARD_TIMES), in so many dispatches: {}",
+        text.join("; ")
+    );
+}
 
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.

@@ -3976,6 +3976,7 @@ impl State {
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         if self.cache_viewports(viewports) {
             crate::draw::viewports(list, viewports);
+            self.tally.add(C::Viewports);
         }
     }
 
@@ -6178,7 +6179,12 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
-            self.tally.draw(false, u32::MAX, x, 0, 0, 0);
+            self.tally.mesh(x);
+            if crate::cardzones::times()
+                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            {
+                crate::cardzones::mesh(p, x);
+            }
             list.acted();
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);

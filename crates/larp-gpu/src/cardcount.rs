@@ -66,8 +66,15 @@ pub(crate) enum C {
     /// list, and read in place (`LARP_CONSTANTS_IN_PLACE`).
     ConstantsCopied,
     ConstantsPlaced,
+    /// Global barriers of any access between named stages
+    /// (`LARP_BARRIER_ANY_FULL`); viewports set anew; mesh dispatches and
+    /// their groups.
+    AnyToAny,
+    Viewports,
+    Mesh,
+    Groups,
 }
-const N: usize = C::ConstantsPlaced as usize + 1;
+const N: usize = C::Groups as usize + 1;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -93,6 +100,15 @@ impl Tally {
     #[inline]
     pub(crate) fn add(&mut self, what: C) {
         self.counts[what as usize] += 1;
+    }
+
+    /// A mesh dispatch of `groups`.
+    #[inline]
+    pub(crate) fn mesh(&mut self, groups: u32) {
+        self.add(C::Draws);
+        self.add(C::Mesh);
+        self.counts[C::Groups as usize] += groups;
+        self.last = None;
     }
 
     /// The title set something on the list.
@@ -144,7 +160,8 @@ fn text(v: &[f64; N]) -> String {
          same reads {:.0}, {:.0} calls of those alone; ours: {:.1} around copies, {:.1} pipeline \
          syncs, {:.1} clamps, {:.1} preludes, {:.1} twins; sent: {:.1} calls of {:.0} lists, {:.1} ended at a write, \
          {:.1} calls of our own; clears {:.1} colour, {:.1} depth; constants on the \
-         card off 256 bytes: {:.1} copied, {:.1} read in place",
+         card off 256 bytes: {:.1} copied, {:.1} read in place; {:.0} globals of any access \
+         between named stages; {:.0} viewports; {:.0} mesh dispatches of {:.0} groups",
         n(C::Draws),
         n(C::Empty),
         n(C::Alike),
@@ -179,6 +196,10 @@ fn text(v: &[f64; N]) -> String {
         n(C::DepthClears),
         n(C::ConstantsCopied),
         n(C::ConstantsPlaced),
+        n(C::AnyToAny),
+        n(C::Viewports),
+        n(C::Mesh),
+        n(C::Groups),
     )
 }
 

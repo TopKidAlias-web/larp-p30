@@ -997,9 +997,51 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// `LARP_BARRIER_ANY_FULL`: a global barrier of any access to any between
+/// named stages is recorded as ALL to ALL. That orders more, never less, and
+/// costs an NVIDIA card less: naming a stage beside any access made it
+/// 0.6 us longer behind a dispatch, and no shorter behind a draw
+/// (`examples/gpubench.rs`). Clean to flip: decided at each barrier.
+static ANY_AS_FULL: larp_core::live::Live = larp_core::live::Live::new("LARP_BARRIER_ANY_FULL");
+
+/// Whether `g` is of any access to any, between stages both named (none and
+/// split ones have rules of their own) and not both ALL.
+fn any_to_any(g: &Global) -> bool {
+    const SPLIT: u32 = 0x8000_0000;
+    g.access == [ACCESS_COMMON; 2]
+        && g.sync != [SYNC_ALL; 2]
+        && g.sync.iter().all(|&s| s != SYNC_NONE && s & SPLIT == 0)
+}
+
+#[cfg(test)]
+#[test]
+fn only_named_stages_with_any_access_are_made_all() {
+    let g = |sync, access| any_to_any(&Global { sync, access });
+    assert!(g([SYNC_ALL, SYNC_COPY], [0, 0]));
+    assert!(g([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [0, 0]));
+    assert!(!g([SYNC_ALL, SYNC_ALL], [0, 0]));
+    assert!(!g([SYNC_NONE, SYNC_COPY], [0, 0]));
+    assert!(!g([SYNC_COPY, 0x8000_0000], [0, 0]));
+    assert!(!g([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, 0]));
+    assert!(any_to_any(&Wait::CopyBefore.global()));
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let any = globals.iter().filter(|g| any_to_any(g)).count();
+    let widened: Vec<Global>;
+    let globals = if any == 0 {
+        globals
+    } else {
+        crate::cardcount::add(crate::cardcount::C::AnyToAny, any as u64);
+        if ANY_AS_FULL.on() {
+            widened = globals.iter().map(|g| if any_to_any(g) { FULL } else { *g }).collect();
+            &widened
+        } else {
+            globals
+        }
+    };
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
