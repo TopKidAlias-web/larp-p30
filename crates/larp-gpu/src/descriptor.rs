@@ -1260,15 +1260,51 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 1024;
+/// The stripes slots in a row go through without `LARP_RECORD_STRIPES`.
+const STRIPES_IN_ROW: usize = 64;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
+///
+/// With `LARP_RECORD_STRIPES` by its 4 KiB instead. A thread fills, writes
+/// and reads the slots of one place for a while; by slot it went through all
+/// 64 stripes doing so, and every thread through the same 64, so nearly
+/// every record read loaded, and every record written took, a line another
+/// processor had just written. By 4 KiB its stripe stays in its processor's
+/// cache. What a stripe says is as before: a record's reads and writes both
+/// use the one stripe its address gives.
+///
+/// Flip class: none, set at launch (a write under way and a read of the
+/// same record must use one stripe).
+#[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[stripe_of(handle, by_place())].0
+}
+
+#[inline]
+fn stripe_of(handle: u64, by_place: bool) -> usize {
+    if by_place {
+        ((handle >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize
+    } else {
+        (handle >> 5) as usize % STRIPES_IN_ROW
+    }
+}
+const _: () = assert!(STRIPES == 1 << (64 - 54));
+
+#[inline]
+fn by_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_RECORD_STRIPES");
+        if on {
+            tracing::info!("view records: their reads and writes are counted by 4 KiB of slots (LARP_RECORD_STRIPES)");
+        }
+        on
+    })
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1352,11 +1388,22 @@ fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     if handle.is_multiple_of(16) {
         let mut words = [0; N];
         for (k, part) in words.chunks_mut(4).enumerate() {
+            // One instruction, written out: a volatile read of the 16 bytes
+            // was compiled to two loads of 8, which can meet the title's
+            // fill between them.
+            let four: core::arch::x86_64::__m128i;
             // SAFETY: inside the slot (16 bytes at least, 32 for a view's
-            // whole record), aligned; volatile, so one load of the 16 bytes.
-            let four: [u32; 4] = unsafe {
-                std::mem::transmute(((handle + 16 * k as u64) as *const core::arch::x86_64::__m128i).read_volatile())
-            };
+            // whole record), aligned; it reads them and writes nothing.
+            unsafe {
+                core::arch::asm!(
+                    "movdqa {four}, xmmword ptr [{at}]",
+                    four = out(xmm_reg) four,
+                    at = in(reg) handle + 16 * k as u64,
+                    options(nostack, preserves_flags, readonly)
+                );
+            }
+            // SAFETY: both are 16 bytes of any value.
+            let four: [u32; 4] = unsafe { std::mem::transmute(four) };
             part.copy_from_slice(&four[..part.len()]);
         }
         return words;
@@ -1549,21 +1596,37 @@ pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
 /// name without a lookup; zero for any other view. The title's table fill copies a slot's
 /// 32 bytes whole (`descriptor_table_fill`) and its device calls copy slots
 /// whole ([`copy_simple`]); bytes 12 to 32 are the layer's alone.
+///
+/// It is the slot as it lies, so that it is stored and copied as the two
+/// 16-byte words it was read as. (Seven words, it was stored as 16, 8 and 4
+/// bytes and then copied by loads that each met two of those stores, which
+/// a processor cannot answer from its store queue: the copy was the hottest
+/// instruction of a bind.)
 #[derive(Clone, Copy)]
+#[repr(C, align(16))]
 pub(crate) struct Record {
+    tag: u32,
     pub(crate) i: u32,
     pub(crate) generation: u32,
     pub(crate) carried: [u32; 5],
 }
 
+impl Record {
+    pub(crate) fn new(i: u32, generation: u32) -> Record {
+        Record { tag: VIEW_TAG, i, generation, carried: [0; 5] }
+    }
+}
+
 /// The record at `handle` (a slot of a view heap), if it names a view that
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
+#[inline]
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    // SAFETY: a `Record` is eight words in order, of any value.
+    let r: Record = unsafe { std::mem::transmute(read_record::<8>(handle)) };
+    (r.tag == VIEW_TAG && r.generation >> KIND_SHIFT != CONSTANT).then_some(r)
 }
 
 /// A description of `N` words, if the title passes one.

@@ -392,13 +392,14 @@ fn can_coalesce_span(
 /// The ticket a cut takes before its bytes are read ([`Queued::seq`]): one
 /// count for the feed and every [`Shard`], so copies from all of them can
 /// be put back in the order their tickets were taken.
-static SEQ: AtomicU64 = AtomicU64::new(1);
+/// On a line of its own: every announcing thread writes it.
+static SEQ: crate::unshared::Apart = crate::unshared::Apart(AtomicU64::new(1));
 
 /// A ticket for a cut whose bytes are read next. The read-modify-write is
 /// sequentially consistent, so the bytes read after it are not read
 /// before it.
 fn ticket() -> u64 {
-    SEQ.fetch_add(1, Ordering::SeqCst)
+    SEQ.0.fetch_add(1, Ordering::SeqCst)
 }
 
 /// Appends a queued copy to `queued`, coalescing with the previous entry

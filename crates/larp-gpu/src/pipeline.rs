@@ -561,6 +561,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
+    if crate::unshared::ON.on() && p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }

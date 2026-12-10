@@ -3723,6 +3723,8 @@ struct Kept {
 pub(crate) enum Found {
     Kept(std::rc::Rc<Arc<Shadow>>),
     Shared(Arc<Shadow>),
+    /// One that lasts for the run, counted nowhere (`crate::unshared`).
+    Lasting(&'static Arc<Shadow>),
 }
 
 impl std::ops::Deref for Found {
@@ -3732,6 +3734,7 @@ impl std::ops::Deref for Found {
         match self {
             Found::Kept(copy) => copy,
             Found::Shared(copy) => copy,
+            Found::Lasting(copy) => copy,
         }
     }
 }
@@ -3742,6 +3745,7 @@ impl Found {
         match self {
             Found::Kept(copy) => Arc::clone(&copy),
             Found::Shared(copy) => copy,
+            Found::Lasting(copy) => Arc::clone(copy),
         }
     }
 }
@@ -4316,6 +4320,16 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
 }
 
+/// [`find`], with a copy that lasts for the run lent (`crate::unshared`).
+#[track_caller]
+pub(crate) fn lend(address: u64, len: u64) -> Option<crate::unshared::Lent> {
+    use crate::unshared::Lent;
+    found(address, len).map(|found| match found {
+        Found::Lasting(copy) => Lent::Lasting(copy),
+        found => Lent::Counted(found.shared()),
+    })
+}
+
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
 /// ask that uses the copy and lets it go.
 #[track_caller]
@@ -4323,6 +4337,11 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
+        if crate::unshared::ON.on()
+            && let Some(copy) = crate::pieces::lasting(address)
+        {
+            return Some(Found::Lasting(copy));
+        }
         return crate::pieces::answer(address).map(Found::Shared);
     }
     // An address of the streaming allocator's arena reaching the card with

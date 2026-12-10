@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -153,6 +153,7 @@ pub fn open(base: usize, len: usize) {
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    let _ = LASTING.set((0..slots).map(|_| OnceLock::new()).collect());
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -322,6 +323,20 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+/// Of those, the large buffers' (`LARP_UNSHARED`, [`lasting`]): made once in
+/// a slot and never let go ([`Rest::Own`] alone frees a slot, and only a
+/// piece's own buffer is one), so one stands in its slot for the run.
+static LASTING: OnceLock<Box<[OnceLock<Arc<Shadow>>]>> = OnceLock::new();
+
+/// [`answer`], where the buffer is a large one: with no lock taken and
+/// nothing counted. Diagnostics builds count every answer: none here.
+pub(crate) fn lasting(address: u64) -> Option<&'static Arc<Shadow>> {
+    if cfg!(feature = "diagnostics") || !holds(address, 1) {
+        return None;
+    }
+    LASTING.get()?.get(slot_of(address) as usize)?.get()
+}
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
@@ -452,6 +467,13 @@ impl State {
                 if let Some(e) = shadows.get_mut(s as usize) {
                     *e = Some(shadow.clone());
                 }
+            }
+            // (A large buffer has one slot, which no other buffer ever has.)
+            if large
+                && slots == 1
+                && let Some(place) = LASTING.get().and_then(|l| l.get(slot as usize))
+            {
+                let _ = place.set(shadow.clone());
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
