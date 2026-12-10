@@ -623,6 +623,7 @@ impl Spans {
 
 mod copy_stream;
 mod heap_scatter;
+mod sendprep;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -2211,6 +2212,10 @@ struct CardClock {
     sent: [std::sync::Condvar; 2],
     /// Per queue: a wait for the other queue was put on it.
     waits: [std::sync::Condvar; 2],
+    /// The copy queue's fence ([`Host::copy_fence`]), and per queue: a wait
+    /// for it was put on the queue.
+    copy: ID3D12Fence,
+    copy_waits: [std::sync::Condvar; 2],
 }
 
 /// [`CardClock`]'s state.
@@ -2226,6 +2231,8 @@ struct ClockState {
     /// watched, oldest first: the signals sent on its fence before the
     /// wait, and the value of the other queue's host fence it waits for.
     waits: [std::collections::VecDeque<(u64, u64)>; 2],
+    /// As `waits`, for the copy queue's fence (with [`late_log`]).
+    copy_waits: [std::collections::VecDeque<(u64, u64)>; 2],
     /// Per queue, while it stands at a wait for the other queue (what was
     /// sent to it before the wait has run, the other has not reached the
     /// wait's value): since when.
@@ -2291,6 +2298,59 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
             CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         clock_both(&mut state);
+    }
+}
+
+/// `LARP_CARD_LATE_LOG`: with each frame line, at info, why the card had
+/// nothing to run: nothing was sent (the processor is late), or a queue
+/// stood at a fence with work behind it.
+fn late_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_LATE_LOG"))
+}
+
+/// Since the last line, per host queue: the microseconds it stood at a wait
+/// for the copy queue, and the waits it stood at.
+static COPY_STOOD: [[std::sync::atomic::AtomicU64; 2]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
+/// The clock's third thread for host queue `queue`, with [`late_log`]: as
+/// [`card_clock_held`], for its waits for the copy queue. A thread is told
+/// of a fence some time after the card gets there, at both ends of a stand
+/// alike: one shorter than that is not seen.
+fn card_clock_copies(clock: &'static CardClock, queue: usize) {
+    // SAFETY: a plain event of our own.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return;
+    };
+    let reached = |fence: &ID3D12Fence, value: u64| {
+        // SAFETY: a plain query; the fence and this thread's event.
+        unsafe {
+            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
+                WaitForSingleObject(event, INFINITE);
+            }
+        }
+    };
+    loop {
+        let (before, value) = {
+            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+            loop {
+                if let Some(wait) = state.copy_waits[queue].pop_front() {
+                    break wait;
+                }
+                state = clock.copy_waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        reached(&clock.fences[queue], before);
+        // SAFETY: a plain query.
+        if unsafe { clock.copy.GetCompletedValue() } >= value {
+            continue;
+        }
+        let since = std::time::Instant::now();
+        reached(&clock.copy, value);
+        COPY_STOOD[queue][0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+        COPY_STOOD[queue][1].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2433,6 +2493,19 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
+    }
+    if late_log() {
+        let [g, c] = COPY_STOOD.each_ref().map(|q| q.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames));
+        tracing::info!(
+            "card late: per frame of {ms:.2} ms: nothing sent {idle:.2} ms ({behind:.2} with the submit thread preparing, \
+             {:.2} with the title not submitting); graphics at copies {:.2} ms ({:.1} stands), at compute {graphics:.2} ms; \
+             compute at copies {:.2} ms ({:.1} stands), at graphics {compute:.2} ms",
+            (idle - behind).max(0.0),
+            g[0] / 1000.0,
+            g[1],
+            c[0] / 1000.0,
+            c[1],
+        );
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
@@ -8900,11 +8973,14 @@ impl Host {
                 Some(CardClock {
                     fences: [fence()?, fence()?],
                     host: self.fences.clone(),
+                    copy: self.copy_fence.clone(),
+                    copy_waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
                     state: Mutex::new(ClockState {
                         sent: [0; 2],
                         idle: [Some(now); 2],
                         none: None,
                         waits: Default::default(),
+                        copy_waits: Default::default(),
                         held: [None; 2],
                         both: None,
                     }),
@@ -8922,6 +8998,12 @@ impl Host {
                 let name = format!("larp-card-clock-{}-held", crate::queues::name(queue));
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_held(clock, queue)) {
                     tracing::warn!(error = %e, "card's clock: no thread; its held times stay 0");
+                }
+                if late_log() {
+                    let name = format!("larp-card-clock-{}-copies", crate::queues::name(queue));
+                    if let Err(e) = std::thread::Builder::new().name(name).spawn(move || card_clock_copies(clock, queue)) {
+                        tracing::warn!(error = %e, "card's clock: no thread; its stands at copies stay 0");
+                    }
                 }
             }
         });
@@ -9473,6 +9555,15 @@ impl Host {
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+        if late_log()
+            && let Some(clock) = self.card_clock()
+        {
+            let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+            let before = state.sent[queue];
+            state.copy_waits[queue].push_back((before, value));
+            drop(state);
+            clock.copy_waits[queue].notify_one();
+        }
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:
@@ -11940,6 +12031,13 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
+        // (`LARP_SEND_AS_PREPARED=report`)
+        let cut = if sendprep::reports() && late && !own && queue == crate::queues::GRAPHICS {
+            sendprep::cut(runs)
+        } else {
+            None
+        };
+        let mut cut_ready = None;
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -12101,6 +12199,9 @@ impl Host {
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
+            if cut == Some(i) {
+                cut_ready = Some(std::time::Instant::now());
+            }
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -12329,6 +12430,10 @@ impl Host {
             None
         };
         if late {
+            if let Some(ready) = cut_ready {
+                let idle = self.card_clock().and_then(|c| c.state.lock().unwrap_or_else(|e| e.into_inner()).idle[queue]);
+                sendprep::sent(ready, idle);
+            }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -16115,6 +16220,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
+        sendprep::report(frames);
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,

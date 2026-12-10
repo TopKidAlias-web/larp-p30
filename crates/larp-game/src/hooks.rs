@@ -855,27 +855,9 @@ pub struct RenderPhases {
     pub id: usize,
     /// Our names for the numbers we know.
     pub names: &'static [(u32, &'static str)],
-    /// The recording threads' queue of phase jobs.
-    pub queue: PhaseQueue,
-}
-
-/// The queue `frame_run_render_phases` (title+0x43C_38A0) hands the
-/// parallel phases of a run to the recording threads through, read in the
-/// image: a ring of 128 job pointers under a lock; a job is pushed at the
-/// write index + 1 and taken by `frame_subrender_worker_main` at `read` + 1
-/// (each the index of the last one, wrapping at 128); `count` are queued. A
-/// null job for each thread follows a run's last. A job begins with the
-/// pointer to its phase's record (`RenderPhases::id` of it: its number).
-/// The runner then waits for the run's jobs one after another in the run's
-/// order and sends each one's list, whoever recorded it and when.
-#[derive(Debug, Clone, Copy)]
-pub struct PhaseQueue {
-    /// In `frame_subrender_worker_main`, the call that takes the queue's
-    /// lock (its rcx) before a thread takes the next job.
+    /// In `frame_subrender_worker_main`, the call that takes the job queue's
+    /// lock before a recording thread takes its next job.
     pub take_lock: CallSite,
-    pub ring: usize,
-    pub read: usize,
-    pub count: usize,
 }
 
 /// The title's statements that a range of its graphics heap (regions R2 to
@@ -1602,12 +1584,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         // [rcx+8]`); a third and a jump follow.
         invoke: Function { rva: 0x43C_3890, entry: &[0x8B, 0x51, 0x18, 0x48, 0x8B, 0x41, 0x08], rip_relative: &[] },
         id: 0x1C,
-        queue: PhaseQueue {
-            take_lock: CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
-            ring: 0x9C3_BA30,
-            read: 0x9C3_BE4C,
-            count: 0x9C3_BE50,
-        },
+        take_lock: CallSite { rva: 0x43C_42AC, bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00] },
         names: &[
             (1, "lighting"),
             (2, "radar"),
