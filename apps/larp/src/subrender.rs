@@ -635,6 +635,42 @@ fn asked(most: usize) -> Option<usize> {
     }
 }
 
+/// The bits of the title's mask of async compute passes that it starts
+/// without and some pass of it asks about (title+0x8DFE20 0x2000, 0x1F91A10
+/// 0x80, 0x1F91A20 0x100, 0x5CB6C40 0x20).
+const ASYNC_PASSES_LEFT_OUT: u32 = 0x21A0;
+
+/// The bits `LARP_ASYNC_PASSES` asks for: a hexadecimal number.
+fn async_bits(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let bits = u32::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16).ok()?;
+    (bits & !ASYNC_PASSES_LEFT_OUT == 0).then_some(bits)
+}
+
+/// `LARP_ASYNC_PASSES=<hex>` (none): passes the title leaves on its
+/// graphics queue ([`ASYNC_PASSES_LEFT_OUT`]) are let go to its async
+/// compute queue, by its own switch for each, its own fences ordering
+/// them. Only for finding out: its makers left these off, so the picture
+/// is to be compared, not trusted. Needs async compute
+/// (`LARP_SUBRENDER_WORKERS=5`).
+fn async_passes(s: &Subrender, base: usize) {
+    let Ok(text) = std::env::var("LARP_ASYNC_PASSES") else { return };
+    let Some(bits) = async_bits(&text) else {
+        tracing::warn!("async passes: LARP_ASYNC_PASSES={text} is not a hexadecimal number of bits of {ASYNC_PASSES_LEFT_OUT:#x}");
+        return;
+    };
+    let site = &s.async_passes;
+    let mut new = site.old.to_vec();
+    let mask = u32::from_le_bytes([new[1], new[2], new[3], new[4]]) | bits;
+    new[1..].copy_from_slice(&mask.to_le_bytes());
+    // SAFETY: the table is for this exact image, mapped at `base`; the bytes
+    // replaced are compared; no title code has run.
+    match unsafe { larp_loader::patch(base + site.rva, site.old, &new) } {
+        Ok(()) => tracing::info!("async passes: the title's mask is {mask:#x} (LARP_ASYNC_PASSES)"),
+        Err(e) => tracing::warn!("async passes: title+{:#x} not patched: {e}", site.rva),
+    }
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -645,6 +681,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return;
     };
+    async_passes(s, base);
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
     let added = &s.added[..threads - BUILT];
