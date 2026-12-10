@@ -611,8 +611,7 @@ fn written_sharded(address: usize, end: usize, event: Event, start: usize, stop:
 /// behind for a later send (`LARP_HEAP_EARLY`). No one else holds two of
 /// these locks at a time.
 fn take_all_at_once(feed: &mut Feed, number: u64) -> Vec<Queued> {
-    let mut shards: [std::sync::MutexGuard<'_, Shard>; SHARDS] =
-        std::array::from_fn(|i| SHARD[i].lock().unwrap_or_else(|e| e.into_inner()));
+    let mut shards = all_held(&SHARD);
     let mut runs: Vec<Vec<Queued>> = Vec::new();
     for s in &mut shards {
         if s.queued.is_empty() {
@@ -627,6 +626,14 @@ fn take_all_at_once(feed: &mut Feed, number: u64) -> Vec<Queued> {
     take_queued_pieces(&all, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
     runs.push(all);
     merge_by_key(runs, |q| q.seq)
+}
+
+/// Every one of `locks`, held at once. A ticket is drawn and its copy
+/// queued under one hold of one of them, so while all are held every ticket
+/// drawn so far is queued: what is taken then has every ticket below the
+/// next one's.
+fn all_held<T, const N: usize>(locks: &[Mutex<T>; N]) -> [std::sync::MutexGuard<'_, T>; N] {
+    std::array::from_fn(|i| locks[i].lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// `LARP_HEAP_EARLY`: a submission sends the copies queued so far as soon
@@ -2303,6 +2310,83 @@ mod tests {
         let clone = t.elapsed();
         let us = |d: std::time::Duration| (d.saturating_sub(clone)).as_secs_f64() * 1e6 / f64::from(rounds);
         println!("take_all order: grow and sort {:.1} us, merge {:.1} us a send", us(old), us(new));
+    }
+
+    /// `LARP_HEAP_EARLY`'s order, on threads: writers draw a ticket and
+    /// queue a write to a cell under their shard's lock ([`super::all_held`]'s
+    /// rule) while a taker sends twice a submission, as `Host::submit`
+    /// does. No send holds a ticket below one sent before, and the cells
+    /// sent in that order end as the tickets' order leaves them.
+    #[test]
+    fn early_takes_never_leave_an_older_copy_for_a_later_send() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        const SHARDS: usize = 16;
+        const CELLS: u64 = 5;
+        const WRITES: u64 = 4000;
+        let shards: [std::sync::Mutex<Vec<(u64, u64)>>; SHARDS] = std::array::from_fn(|_| Default::default());
+        let (next, writing) = (AtomicU64::new(0), AtomicUsize::new(SHARDS));
+        let sends = std::thread::scope(|s| {
+            for (i, shard) in shards.iter().enumerate() {
+                let (next, writing) = (&next, &writing);
+                s.spawn(move || {
+                    for n in 0..WRITES {
+                        {
+                            let mut queued = shard.lock().unwrap();
+                            let seq = next.fetch_add(1, Ordering::Relaxed);
+                            if n % 16 == 0 {
+                                std::thread::yield_now();
+                            }
+                            queued.push((seq, (seq * 7 + i as u64) % CELLS));
+                        }
+                        if n % 64 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    writing.fetch_sub(1, Ordering::Release);
+                });
+            }
+            let take = || {
+                let mut held = super::all_held(&shards);
+                super::merge_by_key(held.iter_mut().map(|q| std::mem::take(&mut **q)).collect(), |q| q.0)
+            };
+            let mut sends: Vec<Vec<(u64, u64)>> = Vec::new();
+            loop {
+                let done = writing.load(Ordering::Acquire) == 0;
+                // The early send and the one ahead of the lists.
+                sends.push(take());
+                std::thread::yield_now();
+                sends.push(take());
+                if done {
+                    break sends;
+                }
+            }
+        });
+        let sent: Vec<(u64, u64)> = sends.into_iter().flatten().collect();
+        assert_eq!(sent.len() as u64, SHARDS as u64 * WRITES);
+        assert!(sent.iter().enumerate().all(|(k, q)| q.0 == k as u64), "a send left an older copy for a later one");
+        let cells = |of: &[(u64, u64)]| {
+            let mut cells = [u64::MAX; CELLS as usize];
+            of.iter().for_each(|q| cells[q.1 as usize] = q.0);
+            cells
+        };
+        let mut ordered = sent.clone();
+        ordered.sort_by_key(|q| q.0);
+        assert_eq!(cells(&sent), cells(&ordered));
+    }
+
+    /// The take it replaces, a shard at a time: one that passed a shard
+    /// before an older copy of the same bytes was queued there, and took a
+    /// newer one from another, leaves the older for the next send. Why the
+    /// early send does not use it.
+    #[test]
+    fn a_take_of_one_shard_at_a_time_can_leave_an_older_copy() {
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let mut first = std::mem::take(&mut a);
+        a.push(0u64); // its shard passed already
+        b.push(1u64);
+        first.extend(std::mem::take(&mut b));
+        let second = a;
+        assert!(second[0] < first[0]);
     }
 
     #[test]
