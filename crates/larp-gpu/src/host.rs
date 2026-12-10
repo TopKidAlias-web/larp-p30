@@ -16342,6 +16342,9 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
+            if crate::stall::spikes_on() {
+                tracing::info!("{}", crate::queue::stood_line(line_frames as f64));
+            }
             crate::cardcount::line(line_frames);
             crate::cardzones::report();
             crate::shadow::memory_line();

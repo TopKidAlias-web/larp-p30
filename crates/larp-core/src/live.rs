@@ -50,6 +50,12 @@ impl Live {
         }
     }
 
+    /// Whether the switch is on, or `LARP_AB` may turn it on later: what it
+    /// needs placed before the title runs is placed then.
+    pub fn asked(&'static self) -> bool {
+        self.on() || tested().iter().any(|n| n == self.name)
+    }
+
     #[cold]
     fn first(&'static self) -> bool {
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());

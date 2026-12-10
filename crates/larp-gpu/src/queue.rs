@@ -184,6 +184,37 @@ static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
 /// How often the memory of a value wait a queue stands at is read.
 const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 
+/// `LARP_VALUE_WATCH_FAST` (off): for the first [`FAST_FOR`] of a stand the
+/// watcher reads the memory again and again with no sleep. A sleep of
+/// [`VALUE_WATCH`] takes some 500 us here (measured on the 9950X3D; the
+/// host's timer has no finer turn), and the queue, with the work behind
+/// it, goes on that much later than the store. It only looks sooner: what
+/// lets a queue go on is as before. Flip class: clean.
+static FAST_WATCH: larp_core::live::Live = larp_core::live::Live::new("LARP_VALUE_WATCH_FAST");
+const FAST_FOR: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// When a queue came to the unmet value it stands at (microseconds since
+/// [`BEGAN`]); and since the last line: the stands that ended, their
+/// microseconds, and the times the watcher was first to see the value.
+static BEGAN: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+static STOOD_SINCE: AtomicU64 = AtomicU64::new(0);
+static STOOD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line, over `frames` frames: how long the title's
+/// queues stood at memory values that were not there yet.
+pub(crate) fn stood_line(frames: f64) -> String {
+    let [stands, us, seen] = STOOD.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64);
+    let frames = frames.max(1.0);
+    format!(
+        "queues at memory values not there yet, per frame: {:.1} stands, {:.2} ms; {:.1} of them ended by the watcher \
+         (LARP_VALUE_WATCH_FAST {})",
+        stands / frames,
+        us / 1000.0 / frames,
+        seen / frames,
+        if FAST_WATCH.on() { "on" } else { "off" }
+    )
+}
+
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
 ///
@@ -201,15 +232,26 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// 60).
 fn watch_values() {
     crate::host::chain_thread();
+    // When the wait now stood at was come to, for `LARP_VALUE_WATCH_FAST`.
+    let mut since = std::time::Instant::now();
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);
             while !*stands {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
+                since = std::time::Instant::now();
             }
         }
-        std::thread::sleep(VALUE_WATCH);
+        if FAST_WATCH.on() && since.elapsed() < FAST_FOR {
+            // (Some 10 us; a processor is given up if another thread wants it.)
+            for _ in 0..64 {
+                std::hint::spin_loop();
+            }
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(VALUE_WATCH);
+        }
         // Without a wait for a lock a looker holds: it looks itself.
         let met = WAITING.try_lock().is_ok_and(|waiting| {
             waiting.iter().any(|&q| {
@@ -221,6 +263,7 @@ fn watch_values() {
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+            STOOD[2].fetch_add(1, Ordering::Relaxed);
             if seen <= 4 || seen.is_power_of_two() {
                 tracing::debug!(
                     times = seen,
@@ -241,6 +284,13 @@ fn stands_at_value(stands: bool) {
     }
     *now = stands;
     drop(now);
+    let at = u64::try_from(BEGAN.elapsed().as_micros()).unwrap_or(0).max(1);
+    if stands {
+        STOOD_SINCE.store(at, Ordering::Relaxed);
+    } else {
+        STOOD[0].fetch_add(1, Ordering::Relaxed);
+        STOOD[1].fetch_add(at.saturating_sub(STOOD_SINCE.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
         WATCHER.call_once(|| {
