@@ -1543,6 +1543,33 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     Some(Constants::At(buffer.to_owned(), offset))
 }
 
+/// `LARP_CONSTANTS_IN_PLACE`: a table's constant view of bytes in a buffer
+/// on the card, off 256 bytes of it, is read there instead of being copied
+/// where the list stands (three barriers, a copy, and the open pass cut).
+/// The shader reads constants through a raw view, which the host takes on
+/// 16 bytes; the bytes, the buffer and its state are those of a view on 256
+/// bytes, which is bound there already, so the title's barriers order the
+/// read as they do that one's. Clean to flip: each view is placed anew in
+/// each list, and the two kinds may stand side by side.
+static CONSTANTS_WHERE_THEY_ARE: larp_core::live::Live = larp_core::live::Live::new("LARP_CONSTANTS_IN_PLACE");
+
+/// The byte of its buffer a raw view of `size` constant bytes is made at:
+/// where `at` is on 16 bytes and the buffer holds the view whole (`left`
+/// bytes from there), with the 256 bytes its size is rounded to.
+fn raw_offset(at: Option<u64>, left: u64, size: u32) -> Option<u64> {
+    at.filter(|at| at.is_multiple_of(16) && u64::from(size).next_multiple_of(256) <= left)
+}
+
+#[cfg(test)]
+#[test]
+fn constants_are_read_in_place_on_16_bytes_and_whole() {
+    assert_eq!(raw_offset(Some(0x1230), 512, 512), Some(0x1230));
+    assert_eq!(raw_offset(Some(0x1230), 511, 512), None);
+    assert_eq!(raw_offset(Some(0x1230), 300, 260), None);
+    assert_eq!(raw_offset(Some(0x1238), 512, 256), None);
+    assert_eq!(raw_offset(None, 512, 256), None);
+}
+
 /// Where a draw reads the constants of a table's constant view
 /// ([`table_constants`]).
 enum Constants {
@@ -1623,6 +1650,13 @@ fn table_constants(
                     return Some(at);
                 }
             }
+            // A raw view needs 16 bytes, not 256: read where they are.
+            if CONSTANTS_WHERE_THEY_ARE.on()
+                && let Some(offset) = raw_offset(shadow.offset_in(address), shadow.left(address), size)
+            {
+                crate::cardcount::add(C::ConstantsPlaced, 1);
+                return Some(Constants::At(shadow.buffer.clone(), offset));
+            }
             crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
             "not on 256 bytes of the host buffer"
         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
@@ -1648,6 +1682,7 @@ fn table_constants(
             );
         }
         drop(named);
+        crate::cardcount::add(C::ConstantsCopied, 1);
         list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
     };
     if crate::host::late()
