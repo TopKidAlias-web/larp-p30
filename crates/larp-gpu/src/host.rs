@@ -16236,12 +16236,12 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
-            crate::cardcount::line(line_frames);
             larp_core::live::frame_line(draws);
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
+            crate::cardcount::line(line_frames);
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
