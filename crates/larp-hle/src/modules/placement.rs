@@ -309,6 +309,9 @@ pub fn start() {
     if background_mask().is_some() {
         larp_gpu::on_background_thread(background_thread);
     }
+    if mode() == Mode::Title && !efficient_only() {
+        driver::start();
+    }
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -675,8 +678,9 @@ fn listed(mask: u64) -> String {
 /// What the layer does with a mask the title places a thread with, in
 /// [`Mode::Title`].
 enum Placed {
-    /// A mask of console processors: these host processors.
-    Host(u64),
+    /// A mask of console processors: these host processors (`plain`), or
+    /// as a switch that adds some now stands (`mask`).
+    Host { mask: u64, plain: u64, more: Option<More> },
     /// A mask of console processors on a host with no core for each: the
     /// thread is not placed.
     Dropped,
@@ -691,13 +695,81 @@ fn placed(mask: u64) -> Placed {
         return Placed::AsItIs;
     }
     match cores() {
-        Ok(cores) => Placed::Host(with_spare(
-            mask,
-            (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]),
-            spare_cores(),
-        )),
+        Ok(cores) => {
+            let plain = (0..CONSOLE_PROCESSORS).filter(|k| mask >> k & 1 == 1).fold(0, |host, k| host | cores[k]);
+            let more = more(mask, plain);
+            Placed::Host { mask: mask_of(plain, more), plain, more }
+        }
         Err(_) => Placed::Dropped,
     }
+}
+
+/// A switch by which threads may run on more of the host's processors than
+/// their console processors are: those it adds.
+#[derive(Clone, Copy)]
+struct More {
+    switch: &'static larp_core::live::Live,
+    mask: u64,
+}
+
+/// The processors a switch that is on, or that may turn on later
+/// (`LARP_AB`), adds for a thread the title places on `console`, whose host
+/// processors are `plain`.
+fn more(console: u64, plain: u64) -> Option<More> {
+    let (switch, mask) = if spare_joins(console) {
+        (&SPARE, spare_cores()?)
+    } else if recording_joins(console) {
+        (&WIDE, recording_cores()?)
+    } else {
+        return None;
+    };
+    let mask = mask & !plain;
+    (mask != 0).then_some(More { switch, mask })
+}
+
+/// The processors of a thread whose own are `plain`, as `more`'s switch now
+/// stands.
+fn mask_of(plain: u64, more: Option<More>) -> u64 {
+    plain | more.filter(|more| more.switch.on()).map_or(0, |more| more.mask)
+}
+
+/// `LARP_CORES_RECORDING_WIDE` (off unless set), under `LARP_CORES=title`:
+/// a thread the title places on two or more of console processors 8 to 13
+/// and on no other (its list-recording threads and those that feed them)
+/// may run on every processor under the host's larger third-level cache,
+/// where [`recording_cache`] put their console processors' cores.
+///
+/// L35's trace (9950X3D, eight recording and five feeding threads, all on
+/// host processors 0-9): the other hardware thread of a recording thread's
+/// core was busy for 66 to 70% of its running time, while processors 10-15
+/// under the same cache belong to console processors 13, 0 and 1. A
+/// placement only: no mask loses a processor. Turns as [`SPARE`] does.
+static WIDE: larp_core::live::Live = larp_core::live::Live::new("LARP_CORES_RECORDING_WIDE");
+
+/// The processors [`WIDE`] gives: those under the larger cache, where the
+/// recording threads' cores are there; `None` unless the switch is on or
+/// may turn on.
+fn recording_cores() -> Option<u64> {
+    static CORES: OnceLock<Option<u64>> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        if !WIDE.asked() || !recording_cache() {
+            return None;
+        }
+        let better = better()?;
+        let all = cores().as_ref().ok()?;
+        let wide = all[RECORDING..].iter().all(|core| core & better == *core).then_some(better);
+        tracing::info!(
+            "thread placement: LARP_CORES_RECORDING_WIDE: the title's threads placed on console processors 8-13 alone \
+             may run on the host's processors {}",
+            wide.map(listed).unwrap_or_else(|| "(their own only)".into())
+        );
+        wide
+    })
+}
+
+/// Whether [`WIDE`] speaks of a thread the title places on `console`.
+fn recording_joins(console: u64) -> bool {
+    console >> CONSOLE_PROCESSORS == 0 && console & ((1u64 << RECORDING) - 1) == 0 && console.count_ones() >= 2
 }
 
 /// `LARP_CORES_SPARE` (off unless set), under `LARP_CORES=title`: a thread
@@ -716,62 +788,44 @@ fn placed(mask: u64) -> Placed {
 /// Named in `LARP_AB`, it turns while the title runs: the threads so placed
 /// are placed again at each turn ([`turns`]), with exactly the mask the
 /// other side gives them.
-fn spare_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_CORES_SPARE");
-        if on || turns::named() {
-            tracing::info!(
-                turns = turns::named(),
-                "thread placement: LARP_CORES_SPARE: the title's threads placed on two or more of console processors \
-                 0-7 may also run on the host's processors {}",
-                spare_cores().map(listed).unwrap_or_else(|| "(none)".into())
-            );
-        }
-        on
-    });
-    SPARE.on()
-}
-
 static SPARE: larp_core::live::Live = larp_core::live::Live::new("LARP_CORES_SPARE");
 
-/// `LARP_CORES_SPARE` turned while the title runs (`LARP_AB`).
+/// A switch of the placement ([`More`]) turned while the title runs
+/// (`LARP_AB`).
 ///
 /// Flip class: clean. What a thread may run on is all that changes, the
 /// host takes a new mask for a running thread at any moment, and the mask
 /// put back is the very one the other side gives; no thread's work,
-/// priority or order changes. Every thread placed with a mask the spare
-/// cores join is kept by a handle of our own, so its number cannot pass to
-/// another thread; a watcher asks the switch ten times a second and places
-/// them at a turn. One lock spans a placement and its note, so a placement
-/// of the title's that meets a turn ends on the side the switch has.
+/// priority or order changes. Every thread placed with a mask a switch may
+/// add to is kept by a handle of our own, so its number cannot pass to
+/// another thread; a watcher asks the switches ten times a second and
+/// places the threads at a turn. One lock spans a placement and its note,
+/// so a placement of the title's that meets a turn ends on the side the
+/// switch has.
 mod turns {
-    use super::{GroupAffinity, SPARE, host, spare_cores};
+    use super::{GroupAffinity, More, SPARE, WIDE, host, mask_of};
     use std::ffi::c_void;
     use std::sync::{Mutex, MutexGuard, Once, OnceLock};
 
     /// A thread kept: our handle of it, its number, the group it was placed
-    /// with, the mask without the spare cores.
+    /// with, the mask without what the switch adds, and the switch.
     struct Kept {
         thread: usize,
         id: u32,
         place: GroupAffinity,
         plain: u64,
+        more: More,
     }
 
     static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
-    /// Whether `LARP_AB` names the switch.
-    pub(super) fn named() -> bool {
+    /// Whether a switch of the placement may turn.
+    fn named() -> bool {
         static NAMED: OnceLock<bool> = OnceLock::new();
         *NAMED.get_or_init(|| {
-            std::env::var("LARP_AB").is_ok_and(|v| v.split(',').any(|n| n.trim() == "LARP_CORES_SPARE"))
+            let said = std::env::var("LARP_AB").unwrap_or_default();
+            said.split(',').any(|n| matches!(n.trim(), "LARP_CORES_SPARE" | "LARP_CORES_RECORDING_WIDE"))
         })
-    }
-
-    /// The mask of a thread whose own is `plain`, on the side `on`.
-    pub(super) fn mask(plain: u64, spare: u64, on: bool) -> u64 {
-        if on { plain | spare } else { plain }
     }
 
     /// Held by a placement of the title's from before it asks the switch
@@ -783,23 +837,26 @@ mod turns {
     }
 
     impl Placing {
-        /// `thread` was placed as `place` says; `plain`: its mask without
-        /// the spare cores if they join it, else none.
-        pub(super) fn placed(&mut self, thread: *mut c_void, place: GroupAffinity, plain: Option<u64>) {
+        /// `thread` was placed as `place` says; `more`: its mask without
+        /// what a switch adds, and that switch, if one may.
+        pub(super) fn placed(&mut self, thread: *mut c_void, place: GroupAffinity, more: Option<(u64, More)>) {
             let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
             if id == 0 {
                 return;
             }
             let at = self.0.iter().position(|k| k.id == id);
-            match (at, plain) {
-                (Some(at), Some(plain)) => (self.0[at].place, self.0[at].plain) = (place, plain),
+            match (at, more) {
+                (Some(at), Some((plain, more))) => {
+                    let kept = &mut self.0[at];
+                    (kept.place, kept.plain, kept.more) = (place, plain, more);
+                }
                 (Some(at), None) => {
                     let kept = self.0.swap_remove(at);
                     host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(kept.thread as *mut c_void);
                 }
-                (None, Some(plain)) => {
+                (None, Some((plain, more))) => {
                     let Some(thread) = own(thread) else { return };
-                    self.0.push(Kept { thread, id, place, plain });
+                    self.0.push(Kept { thread, id, place, plain, more });
                     static WATCH: Once = Once::new();
                     WATCH.call_once(watch);
                 }
@@ -825,56 +882,234 @@ mod turns {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-                let on = SPARE.on();
-                if was == Some(on) {
+                let now = (SPARE.on(), WIDE.on());
+                if was == Some(now) {
                     continue;
                 }
-                was = Some(on);
+                was = Some(now);
                 let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
-                let spare = spare_cores().unwrap_or(0);
                 let mut done = 0;
                 for k in kept.iter() {
-                    let place = GroupAffinity { mask: mask(k.plain, spare, on) as usize, ..k.place };
+                    let place = GroupAffinity { mask: mask_of(k.plain, Some(k.more)) as usize, ..k.place };
                     done += usize::from(set(k.thread as *mut c_void, &place, std::ptr::null_mut()) != 0);
                 }
                 tracing::info!(
-                    on,
+                    spare = now.0,
+                    recording_wide = now.1,
                     threads = kept.len(),
                     done,
-                    "thread placement: LARP_CORES_SPARE turned: the title's job threads placed again"
+                    "thread placement: a switch turned: the title's threads placed again"
                 );
             }
         });
         if watcher.is_err() {
-            tracing::warn!("thread placement: no thread to turn LARP_CORES_SPARE with; it stays as it is");
+            tracing::warn!("thread placement: no thread to turn the placement's switches with; they stay as they are");
         }
     }
 }
 
 /// The processors of the host's cores of its fastest kind that no console
-/// processor is given, when [`spare_on`]; `None` otherwise or where there are
-/// none.
+/// processor is given, when [`SPARE`] is on or may turn on; `None` otherwise
+/// or where there are none.
 fn spare_cores() -> Option<u64> {
-    static SPARE: OnceLock<Option<u64>> = OnceLock::new();
-    *SPARE.get_or_init(|| {
-        if !larp_core::switch::on("LARP_CORES_SPARE") && !turns::named() {
+    static CORES: OnceLock<Option<u64>> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        if !SPARE.asked() {
             return None;
         }
-        let given = cores().as_ref().ok()?.iter().fold(0, |all, core| all | core);
-        let found = classed_cores().ok()?;
-        let fastest = found.iter().map(|core| core.0).max()?;
-        let spare = found.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1) & !given;
-        (spare != 0).then_some(spare)
+        let spare = ungiven_cores();
+        tracing::info!(
+            "thread placement: LARP_CORES_SPARE: the title's threads placed on two or more of console processors 0-7 \
+             may also run on the host's processors {}",
+            spare.map(listed).unwrap_or_else(|| "(none)".into())
+        );
+        spare
     })
 }
 
-/// The host processors for a title mask `console` already translated to
-/// `host`: with `spare` added where the mask names two or more of console
-/// processors 0 to [`RECORDING`] - 1 (the module's text at [`spare_on`]).
-fn with_spare(console: u64, host: u64, spare: Option<u64>) -> u64 {
-    match spare {
-        Some(spare) if spare_joins(console) && spare_on() => host | spare,
-        _ => host,
+/// The processors of the host's cores of its fastest kind that no console
+/// processor is given, if any.
+fn ungiven_cores() -> Option<u64> {
+    let given = cores().as_ref().ok()?.iter().fold(0, |all, core| all | core);
+    let found = classed_cores().ok()?;
+    let fastest = found.iter().map(|core| core.0).max()?;
+    let spare = found.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1) & !given;
+    (spare != 0).then_some(spare)
+}
+
+/// `LARP_DRIVER_THREADS_APART` (off unless set; may turn while the title
+/// runs), under `LARP_CORES=title`: the D3D12 runtime's own background
+/// threads in this process ("D3D Background Thread N"), which compile the
+/// card driver's optimized shaders at idle priority, run on the host's
+/// processors no console processor is given ([`ungiven_cores`]).
+///
+/// The 18-minute play of 2026-12-10: in 64 of the 77 slow frames of
+/// 16:34-16:36 two to four of them ran through the whole frame, some three
+/// cores of it, minutes after the world was there (the build's shaders were
+/// new to the driver). Idle priority keeps them off a processor the title
+/// wants, not off the other hardware thread of a core it runs on.
+///
+/// Flip class: clean: only where threads the title does not know of may run
+/// changes; each has its own mask back when the switch turns off. The
+/// optimized shaders may arrive later with it (fewer cores make them).
+mod driver {
+    use super::{host, listed, ungiven_cores};
+    use std::ffi::c_void;
+
+    static APART: larp_core::live::Live = larp_core::live::Live::new("LARP_DRIVER_THREADS_APART");
+    const NAME: &str = "D3D Background Thread";
+    /// How often the process's threads are looked through.
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+    struct Known {
+        thread: usize,
+        id: u32,
+        /// What it may run on when left alone, while it is placed.
+        own: Option<usize>,
+        /// Its processor time when last looked at (100 ns).
+        ran: u64,
+    }
+
+    pub(super) fn start() {
+        if !APART.asked() {
+            return;
+        }
+        let Some(mask) = ungiven_cores() else {
+            tracing::info!("thread placement: LARP_DRIVER_THREADS_APART, but every processor is a console processor's; nothing is placed");
+            return;
+        };
+        tracing::info!(processors = listed(mask), "thread placement: LARP_DRIVER_THREADS_APART: the card driver's background threads");
+        let spawned = std::thread::Builder::new().name("larp-driver-apart".into()).spawn(move || {
+            let mut known: Vec<Known> = Vec::new();
+            let mut looked: Option<std::time::Instant> = None;
+            let mut was = None;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                let on = APART.on();
+                let due = looked.is_none_or(|at| at.elapsed() >= EVERY);
+                if !due && was == Some(on) {
+                    continue;
+                }
+                if due {
+                    let over = looked.map(|at| at.elapsed());
+                    looked = Some(std::time::Instant::now());
+                    look(&mut known);
+                    let mut cores = 0.0;
+                    for k in &mut known {
+                        let ran = ran(k.thread);
+                        if let Some(over) = over
+                            && k.ran != 0
+                        {
+                            cores += ran.saturating_sub(k.ran) as f64 / 1e7 / over.as_secs_f64();
+                        }
+                        k.ran = ran.max(1);
+                    }
+                    if cores >= 0.05 {
+                        tracing::info!(
+                            threads = known.len(),
+                            apart = on,
+                            "thread placement: the card driver's background threads ran on {cores:.2} cores since the last look"
+                        );
+                    }
+                }
+                was = Some(on);
+                let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+                for k in &mut known {
+                    match (on, k.own) {
+                        (true, None) => {
+                            let own = set(k.thread as *mut c_void, mask as usize);
+                            k.own = (own != 0).then_some(own);
+                        }
+                        (false, Some(own)) => {
+                            set(k.thread as *mut c_void, own);
+                            k.own = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        if spawned.is_err() {
+            tracing::warn!("thread placement: no thread to place the card driver's threads with");
+        }
+    }
+
+    fn close(handle: usize) {
+        host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(handle as *mut c_void);
+    }
+
+    /// A thread's processor time, user's and kernel's (100 ns).
+    fn ran(thread: usize) -> u64 {
+        let times = host!("kernel32.dll", "GetThreadTimes": extern "system" fn(*mut c_void, *mut u64, *mut u64, *mut u64, *mut u64) -> i32);
+        let [mut made, mut ended, mut kernel, mut user] = [0u64; 4];
+        if times(thread as *mut c_void, &mut made, &mut ended, &mut kernel, &mut user) == 0 { 0 } else { kernel + user }
+    }
+
+    /// Takes the process's threads of that name not known yet into `known`.
+    fn look(known: &mut Vec<Known>) {
+        let next = host!("ntdll.dll", "NtGetNextThread": extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut *mut c_void) -> i32);
+        let number = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32);
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        /// `THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION`.
+        const ACCESS: u32 = 0x20 | 0x40;
+        let mut at: *mut c_void = std::ptr::null_mut();
+        loop {
+            let mut found: *mut c_void = std::ptr::null_mut();
+            let status = next(process, at, ACCESS, 0, 0, &mut found);
+            if !at.is_null() && !known.iter().any(|k| k.thread == at as usize) {
+                close(at as usize);
+            }
+            if status < 0 || found.is_null() {
+                return;
+            }
+            at = found;
+            let id = number(found);
+            if id != 0 && !known.iter().any(|k| k.id == id) && named(found).is_some_and(|name| name.starts_with(NAME)) {
+                known.push(Known { thread: found as usize, id, own: None, ran: 0 });
+            }
+        }
+    }
+
+    /// A thread's description.
+    fn named(thread: *mut c_void) -> Option<String> {
+        let get = host!("kernel32.dll", "GetThreadDescription": extern "system" fn(*mut c_void, *mut *mut u16) -> i32);
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if get(thread, &mut text) < 0 || text.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated text the call made for us.
+        let name = unsafe {
+            let len = (0..256).take_while(|&n| *text.add(n) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+        };
+        host!("kernel32.dll", "LocalFree": extern "system" fn(*mut c_void) -> *mut c_void)(text.cast());
+        Some(name)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_drivers_threads_are_found_by_name_and_once() {
+            let (stop, wait) = std::sync::mpsc::channel::<()>();
+            let (began, named) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::Builder::new()
+                .name(format!("{} 99", super::NAME))
+                .spawn(move || {
+                    // (A thread names itself: it has by now.)
+                    let _ = began.send(());
+                    drop(wait.recv())
+                })
+                .expect("a thread");
+            let _ = named.recv();
+            let mut known = Vec::new();
+            super::look(&mut known);
+            assert_eq!(known.len(), 1);
+            super::look(&mut known);
+            assert_eq!(known.len(), 1);
+            drop(stop);
+            let _ = thread.join();
+            super::close(known[0].thread);
+        }
     }
 }
 
@@ -926,7 +1161,7 @@ pub extern "system" fn SetThreadGroupAffinity(
             }
             set(thread, affinity, previous)
         }
-        Placed::Host(mask) => {
+        Placed::Host { mask, plain, more } => {
             // (The group as the title has it: it reads the thread's own
             // first, and the cores are all of group 0.)
             let host = GroupAffinity { mask: mask as usize, ..asked };
@@ -934,8 +1169,7 @@ pub extern "system" fn SetThreadGroupAffinity(
             if let Some(turns) = &mut turns
                 && done != 0
             {
-                let spare = spare_cores().filter(|_| spare_joins(asked.mask as u64));
-                turns.placed(thread, host, spare.map(|spare| mask & !spare));
+                turns.placed(thread, host, more.map(|more| (plain, more)));
             }
             said(asked.mask as u64, Some(mask), done != 0);
             done
@@ -967,39 +1201,37 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, apart_from, largest_cache_mask, parse_mode, recording_first, slowest_of, with_spare};
+    use super::{CONSOLE_PROCESSORS, Mode, apart_from, largest_cache_mask, parse_mode, recording_first, slowest_of};
 
     #[test]
-    fn spare_cores_join_only_masks_of_two_or_more_job_processors() {
-        // (Off unless LARP_CORES_SPARE is set: the test process sets it.)
-        // SAFETY: tests in this module do not read the variable elsewhere.
-        unsafe { std::env::set_var("LARP_CORES_SPARE", "1") };
-        let spare = Some(0xf000_0000u64);
-        // Two job processors: the spare cores join.
-        assert_eq!(with_spare(0b11, 0x000f_0000, spare), 0xf00f_0000);
-        // All of 0-7: joins; every processor it held is kept.
-        assert_eq!(with_spare(0xff, 0x0fff_f000, spare), 0xffff_f000);
-        // One job processor: unchanged.
-        assert_eq!(with_spare(0b100, 0x0003_0000, spare), 0x0003_0000);
-        // Recording processors only (8-13): unchanged.
-        assert_eq!(with_spare(0x3f00, 0x0000_0fff, spare), 0x0000_0fff);
-        // One job processor and recording ones: unchanged.
-        assert_eq!(with_spare(0x3f01, 0x0000_3fff, spare), 0x0000_3fff);
-        // No spare cores: unchanged.
-        assert_eq!(with_spare(0xff, 0x0fff_f000, None), 0x0fff_f000);
+    fn a_switch_that_is_off_adds_nothing_and_one_that_is_on_takes_nothing_away() {
+        use super::{More, mask_of};
+        static ON: larp_core::live::Live = larp_core::live::Live::new("LARP_TEST_PLACEMENT_ON");
+        static OFF: larp_core::live::Live = larp_core::live::Live::new("LARP_TEST_PLACEMENT_OFF");
+        // SAFETY: no other test reads the variable.
+        unsafe { std::env::set_var("LARP_TEST_PLACEMENT_ON", "1") };
+        let plain = 0x0fff_f000u64;
+        assert_eq!(mask_of(plain, None), plain);
+        assert_eq!(mask_of(plain, Some(More { switch: &OFF, mask: 0xf000_0000 })), plain);
+        assert_eq!(mask_of(plain, Some(More { switch: &ON, mask: 0xf000_0000 })), 0xffff_f000);
     }
 
     #[test]
-    fn a_turn_of_the_spare_cores_puts_back_the_very_mask() {
-        let (plain, spare) = (0x0fff_f000u64, 0xf000_0000u64);
-        let on = super::turns::mask(plain, spare, true);
-        assert_eq!(on, 0xffff_f000);
-        assert_eq!(on & !spare, plain, "what is kept as the thread's own when it is placed with the switch on");
-        assert_eq!(super::turns::mask(on & !spare, spare, false), plain);
-        // The title's mask of all, and one past the console's: not ours.
-        assert!(!super::spare_joins(0xffff_ffff));
-        assert!(super::spare_joins(0xff));
-        assert!(!super::spare_joins(0x3f01));
+    fn which_threads_each_switch_of_the_placement_is_for() {
+        use super::{recording_joins, spare_joins};
+        // Two or more of console processors 0-7: the job threads' group.
+        for console in [0b11, 0xff, 0x3fff] {
+            assert!(spare_joins(console) && !recording_joins(console), "{console:#x}");
+        }
+        // Only 8-13, two or more of them: the recording threads' group.
+        for console in [0x1f00, 0x3f00, 0x300] {
+            assert!(recording_joins(console) && !spare_joins(console), "{console:#x}");
+        }
+        // One processor of either, one job processor beside recording ones,
+        // none, and the title's mask of all, or past the console's.
+        for console in [0b100, 0x2000, 0x3f01, 0, 0xffff_ffff, 0x4300] {
+            assert!(!spare_joins(console) && !recording_joins(console), "{console:#x}");
+        }
     }
 
     #[test]

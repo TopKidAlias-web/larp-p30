@@ -150,10 +150,27 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// `LARP_REFLEX_PLAIN` (off; may turn while the title runs): the driver is
+/// asked not to use the markers to optimize (`bUseMarkersToOptimize` 0; the
+/// markers are still sent and the sleep before the tick stays). With it on
+/// the driver sleeps 2 to 5 ms a frame in dense scenes while the card still
+/// stands idle 1.5 to 2 (the play of 2026-12-10): this asks whether the
+/// marker model's margin is what the card waits for. Flip class: settles
+/// (the driver's own history of frame times).
+static PLAIN: larp_core::live::Live = larp_core::live::Live::new("LARP_REFLEX_PLAIN");
+/// With a mode in [`GIVEN`]: given with [`PLAIN`].
+const PLAINLY: u8 = 0x10;
+
+/// What the driver is to be given: the mode, and [`PLAINLY`].
+fn to_give() -> u8 {
+    let wanted = wanted_now();
+    if wanted != Mode::Off as u8 && PLAIN.on() { wanted | PLAINLY } else { wanted }
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = wanted_now();
-    if GIVEN.load(Relaxed) != wanted {
+    if GIVEN.load(Relaxed) != to_give() {
         return larp_core::i18n::text("status.reflex_next_frame").to_owned();
     }
     match API.get() {
@@ -175,7 +192,7 @@ fn wanted_now() -> u8 {
 }
 
 fn api() -> Option<&'static Api> {
-    let wanted = wanted_now();
+    let wanted = to_give();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
@@ -190,6 +207,8 @@ fn give(wanted: u8) {
     if GIVEN.load(Relaxed) == wanted {
         return;
     }
+    let (given, plain) = (wanted, wanted & PLAINLY != 0);
+    let wanted = wanted & !PLAINLY;
     let on = wanted != Mode::Off as u8;
     // Off with NVAPI never loaded: nothing to tell the driver.
     let api = if on { Some(API.get_or_init(load)) } else { API.get() };
@@ -208,7 +227,7 @@ fn give(wanted: u8) {
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
                 minimum_interval_us: 0,
-                use_markers: 1,
+                use_markers: u8::from(!plain),
                 use_min_queue_time: 0,
                 reserved: [0; 30],
             };
@@ -226,6 +245,7 @@ fn give(wanted: u8) {
             } else if on {
                 tracing::info!(
                     boost,
+                    plain,
                     "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
                 );
                 true
@@ -236,7 +256,7 @@ fn give(wanted: u8) {
         }
     };
     ACTIVE.store(active, Relaxed);
-    GIVEN.store(wanted, Relaxed);
+    GIVEN.store(given, Relaxed);
 }
 
 fn load() -> Result<Api, String> {

@@ -1296,6 +1296,11 @@ static PHASE_INVOKE: AtomicUsize = AtomicUsize::new(0);
 static PHASE_ID: AtomicUsize = AtomicUsize::new(0);
 static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
 
+/// Phase `id` by name, for the log.
+pub fn phase_name(id: u32) -> String {
+    PHASE_NAMES.get().and_then(|names| names.get(id as usize)).map_or_else(|| format!("phase {id}"), |n| n.0.to_owned())
+}
+
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
 /// (`larp_hle::cardzones::title_records`), and a zone on this thread.
@@ -1307,17 +1312,20 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let begun = crate::phases::begin(id);
     let result = original(phase);
+    crate::phases::end(id, begun);
     larp_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
+/// In a build that is a profiler's client, or with `LARP_PHASE_ORDER` or
+/// `LARP_PHASE_LOG` ([`crate::phases`]): detours the title's call of a
 /// render phase in the image at `base`, if it is a build we have it for,
 /// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// they are, and each phase's time is known. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_tracy::ON && !crate::phases::asked() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -1343,8 +1351,12 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
         Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
+        Err(e) => {
+            tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva);
+            return;
+        }
     }
+    crate::phases::place(phases, base);
 }
 
 /// `frame_render_phases_create` as it was.

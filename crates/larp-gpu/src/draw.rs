@@ -2072,7 +2072,11 @@ mod split {
     // SAFETY: `out`'s places are each written by the one thread that took the
     // place's part from `next`, and read once `done` counts them all.
     unsafe impl Sync for Job {}
-    // SAFETY: as above; `Picked` is `Send`.
+    // SAFETY: as above, with `Picked` fit to be handed to another thread:
+    const _: fn() = || {
+        fn handed<T: Send>() {}
+        handed::<Picked>();
+    };
     unsafe impl Send for Job {}
 
     impl Job {
@@ -2128,6 +2132,8 @@ mod split {
         STARTED.call_once(|| {
             for _ in 0..WORKERS {
                 let spawned = std::thread::Builder::new().name("larp-heap-split".into()).spawn(move || {
+                    // (A recording thread waits for each part taken.)
+                    crate::host::chain_thread();
                     let mut seen = 0;
                     loop {
                         let job = {
