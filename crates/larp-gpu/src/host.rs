@@ -3493,8 +3493,10 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        // `LARP_SIDE_QUEUES_HIGH`: high priority (scheduling only).
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            Priority: crate::perf_flags::side_queue_priority(),
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -6606,6 +6608,43 @@ fn bracketed(t: &Touch, f: &Touch, floor: u64) -> u32 {
     f.textures.iter().filter(|(k, u)| u.bracket && (into || !u.write) && !t.textures.contains_key(*k)).count() as u32
 }
 
+/// `LARP_QUEUE_PAIRS=1` (off): what makes [`meet`] order the host queues by
+/// a texture, where the title's waits do not, is said once for each kind.
+fn queue_pairs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_QUEUE_PAIRS"))
+}
+
+#[cold]
+fn queue_pairs(queue: usize, t: &Touch, other: &Touch) {
+    static SAID: Mutex<std::collections::BTreeMap<String, u64>> = Mutex::new(std::collections::BTreeMap::new());
+    for (k, u) in &t.textures {
+        let Some(v) = other.textures.get(k).filter(|v| u.write || v.write) else { continue };
+        // SAFETY: the key is the address of a host texture that a list of
+        // `t`, being submitted, names and holds.
+        let d = unsafe { (*(*k as *const crate::resource::HostTexture)).texture.GetDesc() };
+        let does = |u: &TexUse| if u.write { "writes" } else { "reads" };
+        let text = format!(
+            "a {} submission {} what a flight of the other queue {}: {}x{}x{} f{} mips {} flags {:#x}",
+            crate::queues::name(queue),
+            does(u),
+            does(v),
+            d.Width,
+            d.Height,
+            d.DepthOrArraySize,
+            d.Format.0,
+            d.MipLevels,
+            d.Flags.0
+        );
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let n = said.entry(text.clone()).or_insert(0);
+        *n += 1;
+        if *n == 1 || *n == 10_000 {
+            tracing::info!("queue pairs ({n}): {text}");
+        }
+    }
+}
+
 /// [`Host::graphics_lists`] and [`Host::compute_lists`]: submission `t` to
 /// host queue `queue` against `flights` of the other queue, those above
 /// the title's order (oldest first; `waited`: the other queue's fence value
@@ -6633,6 +6672,9 @@ fn across(
         let s = meet(t, other);
         if s.order {
             shared = fence;
+        }
+        if s.textures && queue_pairs_on() {
+            queue_pairs(queue, t, other);
         }
         for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
             *n += u64::from(on);
@@ -9332,7 +9374,9 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        heap_scatter::copy_queue_behind(self);
+        // Behind every scatter sent so far (`LARP_SCATTER_UNCHAINED`: only
+        // where these copies touch a scatter's buffer).
+        heap_scatter::before_copy_queue(self, copies);
         let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
         let count = runs.len();
         if count == 0 {
@@ -11948,6 +11992,11 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = active.advance_started();
+        // The fed heap's copies known by now, while the rest of this is
+        // prepared (`LARP_HEAP_EARLY`).
+        if late && crate::heapfeed::early() && crate::heapfeed::queued() {
+            crate::heapfeed::send(self, this_submission);
+        }
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
